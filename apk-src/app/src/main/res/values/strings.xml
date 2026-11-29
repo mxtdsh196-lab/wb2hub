@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+ <!--无障碍服务在系统设置里显示的名称 -->
+ <string name="wb_a11y_label">WB2Hub后台守护</string>
+ <!--开启页的说明：把"为什么需要"讲清楚，避免用户以为是偷看屏幕 -->
+ <string name="wb_a11y_desc">仅用于提升网关进程优先级，防止后台被系统清理。本服务不读取屏幕内容、不拦截任何操作。</string>
+</resources>

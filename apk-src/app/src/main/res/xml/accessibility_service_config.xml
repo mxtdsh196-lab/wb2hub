@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+ accessibility_service_config.xml —— wb2hub的"保活型"无障碍服务配置。
+
+ ★这个服务**不读屏、不拦截输入、不注入事件**：canRetrieveWindowContent=false，
+ eventTypes只留最轻的 typeWindowStateChanged（系统要求非空，但我们的
+ onAccessibilityEvent实现是空函数）。
+
+为什么值得开这个权限：
+无障碍服务由 system_server持有 bound连接 →进程 importance从 cached(adj≈200)
+升到 bound档，且**豁免 App Freezer**，被杀后系统还会自动重新绑定。
+这是"李跳跳"这类软件长期不被清的真正机制，不是黑科技。
+
+隐私说明：本服务不调用 getRootInActiveWindow / getWindows /不读任何节点文本。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+ android:description="@string/wb_a11y_desc"
+ android:accessibilityEventTypes="typeWindowStateChanged"
+ android:accessibilityFeedbackType="feedbackGeneric"
+ android:accessibilityFlags="flagDefault"
+ android:notificationTimeout="200"
+ android:canRetrieveWindowContent="false" />
