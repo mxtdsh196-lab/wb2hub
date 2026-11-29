@@ -63,10 +63,11 @@ cp config.example.json config.json
 ./wb2hub
 ```
 
-登录账号：
+登录账号（OAuth 设备码）：
 
 ```bash
-./scripts/login.sh          # CodeBuddy 设备码 OAuth
+go run ./cmd/login --realm=cn realm    # 打印设备码与授权链接
+go run ./cmd/login --realm=cn poll    # 轮询到授权完成，写入 auths/
 ```
 
 验证：
@@ -83,8 +84,10 @@ curl http://127.0.0.1:7863/v1/models \
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
   go build -trimpath -ldflags='-s -w' -o /tmp/libwb2hub.so ./cmd/server
 
-# 2. 准备 libc2a.so / libmihomo.so（图片上游与代理内核，见 docs）
-#    开发调试可先用外部 Clash，App 会自动探测 127.0.0.1:7890
+# 2. 准备 libc2a.so（图片上游）与 libmihomo.so（代理内核）
+#    两者都是可选组件，缺了不影响文本链路：
+#      · 图片上游缺失 → /v1/images/* 不可用
+#      · 代理内核缺失 → App 自动回退到外部 Clash（探测 127.0.0.1:7890）
 
 # 3. 打包（需要 JDK 17 + build-tools 34）
 cd apk-src
