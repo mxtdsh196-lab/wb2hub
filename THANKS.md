@@ -22,6 +22,20 @@ Copyright (c) 2026 Sliverkiss, MIT License。
 | [misakano7545/monkeycode2api-panel](https://github.com/misakano7545/monkeycode2api-panel) | monkeycode 端点与会话常量 |
 | [MiniMax-AI/minimax-code](https://github.com/MiniMax-AI/minimax-code) | minimax 协议（官方开源，无需逆向） |
 | iJetLi/deepseek-harness-codearts | codearts IAM OAuth / SDK-HMAC 签名（仓库已下线） |
+| [basketikun/chatgpt2api](https://github.com/basketikun/chatgpt2api) | 图片生成上游：ChatGPT 官网文本/图片/编辑接口逆向。本项目在此基础上增加了 Android 根证书聚合、DoH 解析、CONNECT 隧道的 ALPN 分流，以及 OAI-Device-Id 与会话绑定 |
+
+## 图片上游的溯源依据
+
+图片上游 `chatgpt2api` 与本项目包内的副本对得上，判定依据：
+
+- `pow.go` 里的浏览器指纹字段高度重合：上游 47 个字符串常量中有 **42 个**在本项目里逐字出现，
+  包括 `"gAAAAAB"` / `"gAAAAAC"` 这类 sentinel token 前缀
+- 公开端点一致：`/v1/images/generations`、`/v1/images/edits`、`/v1/models`
+- PoW 实现同用 `sha3`
+- README 自述均为「ChatGPT 官网图片生成/编辑接口的逆向封装」
+
+本项目在其之上增加了：Android 根证书聚合、DoH 解析、ALPN 按是否走代理分流、
+`OAI-Device-Id` 与会话绑定、token 池重登。
 
 ## 运行时组件（不随本仓库分发）
 
@@ -31,7 +45,7 @@ Copyright (c) 2026 Sliverkiss, MIT License。
 | 组件 | 许可证 | 说明 |
 |---|---|---|
 | [metacubex/mihomo](https://github.com/metacubex/mihomo) | **GPL-3.0** | Android 内置代理内核。以独立进程调用，本项目未修改其源码。如需内置，请自行编译后放入 `apk-src/`，或直接使用外部 Clash |
-| ChatGPT2API | MIT | 图片生成上游。自行准备后放入 `apk-src/` |
+| [basketikun/chatgpt2api](https://github.com/basketikun/chatgpt2api) | MIT | 图片生成上游，须自行编译后放入 `apk-src/` |
 
 > mihomo 是 GPL-3.0，与本项目的 MIT 不兼容。所以**不随本仓库/发布物分发其二进制**，
 > 需要内置内核的用户请自行编译获取。
