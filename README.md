@@ -4,7 +4,7 @@
 
 本项目把这几个平台的接口适配成 OpenAI 格式，客户端改个 `base_url` 就能用。
 账号之间自动轮转，出错的跳过去，过期的自己续。附带一个 Android 端，
-内置 mihomo 内核，不装 Clash 也能跑。
+可以直接用外部 Clash，也可以自行编译 mihomo 内核内置进去。
 
 只用网关也可以，Linux / macOS / 树莓派都行，单个二进制无外部服务依赖。
 
@@ -17,7 +17,7 @@
 - 账号池：轮转、冷却、熔断、多轮对话会话粘性
 - 保活：定时签到，Cookie 失效自动重登（MonkeyCode 走 Cap.js PoW）
 - 图片：走 ChatGPT 网页版，`gpt-image` 系列
-- Android：内置代理内核托管，也可切换外部 Clash 或直连
+- Android：外部 Clash / 自编内核 / 直连 三选，运行时切换
 
 ## 安装
 
@@ -98,8 +98,11 @@ cd ../apk-src
 SO_PATH=/tmp/libwb2hub.so DIST_DIR=./dist bash build.sh
 ```
 
-`libc2a.so`（图片）和 `libmihomo.so`（内核）可选，没有也能跑，只是对应功能不可用：
-图片接口会 503，内核会退到外部 Clash（探测 `127.0.0.1:7890`）。
+`libc2a.so`（图片）和 `libmihomo.so`（内核）**不随本仓库提供**，需要自行准备。缺了也能跑，
+只是对应功能不可用：图片接口会 503，内核会退到外部 Clash（探测 `127.0.0.1:7890`）。
+
+mihomo 是 GPL-3.0，与本项目的 MIT 不兼容，所以不随发布物分发其二进制。
+详见 [THANKS.md](THANKS.md)。
 
 自带的是调试签名，正式使用请换成自己的 keystore。
 
@@ -129,4 +132,4 @@ apk-src/
 
 ## License
 
-MIT
+MIT。第三方组件与协议来源见 [THANKS.md](THANKS.md)。
