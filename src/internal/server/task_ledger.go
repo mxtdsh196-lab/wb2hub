@@ -19,12 +19,24 @@ type TaskLedgerReader interface {
 	Runs() map[string]taskledger.Run
 	// RetryStates 各类任务的当日重试状态（kind → 状态）。
 	RetryStates() map[string]taskledger.RetryState
+	// LastSlots 各类任务最近一次被标记的槽位（kind → `<CST日>|<小时>`）。
+	//
+	// 3.61 起透出：runs 会被手动轮覆盖、只留最近一轮，光看它无法回答
+	// 「今天这档到底跑过没有」；last_slots 才是补跑判定的真值来源。
+	LastSlots() map[string]string
 }
 
 // promTaskKinds 任务指标输出的 kind 维度固定顺序（与 admin_tasks.go 的白名单
 // 同名同序）。顺序写死而非遍历 map：map 迭代序随机会让两次抓取输出不同，
 // 破坏本仓库对「稳定输出」的既有要求。
-var promTaskKinds = []string{"checkin", "activity", "keepalive", "travel", "school", "cat"}
+// ★ 必须覆盖 scheduler 记账用到的全部 kind（见 internal/scheduler/ledger.go）。
+// 原来只列了 6 个主任务，trae / qoder 的独立签到（kind 名带 _checkin 后缀）
+// 虽然真的在跑，但指标里永远不出现——告警规则因此对它们完全失效。
+// 新增签到域时同步改这里。
+var promTaskKinds = []string{
+	"checkin", "activity", "keepalive", "travel", "school", "cat",
+	"trae_checkin", "qoder_checkin",
+}
 
 // promTaskResults wb2api_task_last_run_accounts 的 result 维度固定顺序。
 // total 也在其中——它是本轮涉及量，与 ok/fail/skipped 一起构成完整分解，
@@ -59,5 +71,12 @@ func (h *Handler) taskLedgerStatus() map[string]any {
 	return map[string]any{
 		"runs":  h.cfg.TaskLedger.Runs(),
 		"retry": h.cfg.TaskLedger.RetryStates(),
+		// last_slots（3.61）：每类任务"最近一次被标记的槽位"。
+		//
+		// 为什么要单独透出：排查"今天到底签没签"时，光看 runs 不够 ——
+		// runs 只留最近一轮且会被手动轮覆盖。last_slot 才是补跑判定的真正依据。
+		// 两者分歧（last_slot 已是今天、runs 停在更早）＝"跑了但没跑完"，
+		// 正是 3.61 修的那个漏签形态，现场一眼可辨。
+		"last_slots": h.cfg.TaskLedger.LastSlots(),
 	}
 }

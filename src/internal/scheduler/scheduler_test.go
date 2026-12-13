@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"io"
 	"context"
 	"encoding/json"
 	"errors"
@@ -326,8 +327,106 @@ func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
 	if !st.Disabled {
 		t.Errorf("第 3 次连续 12153 应禁用: %+v", st)
 	}
-	if st.DisabledReason != "12153 session dead" {
-		t.Errorf("disabled_reason=%q want 12153 session dead", st.DisabledReason)
+	// ★ 3.66：reason 不再是硬编码的 "12153 session dead"，而是**上游原文**。
+	//
+	// 老断言锁死了常量文案，导致面板上「被吊销」与「自然过期」长得一模一样，
+	// 运维分不清哪些号值得复查（这正是本轮排查绕远路的原因）。现在写的是
+	// 上游给的那句话，运维一眼能看出是 session 被踢还是 RT 被作废。
+	//
+	// 断言锚在「上游原文被透传」这个行为上，不锚在某一句话的字面 —— 上游改
+	// 措辞时这条测试不该红（改措辞不是我们的 bug）。
+	if st.DisabledReason == "12153 session dead" {
+		t.Errorf("disabled_reason 仍是硬编码常量，应改为上游原文: %q", st.DisabledReason)
+	}
+	if !strings.Contains(st.DisabledReason, "Offline user session not found") {
+		t.Errorf("disabled_reason=%q 应包含上游原文 'Offline user session not found'", st.DisabledReason)
+	}
+}
+
+// TestRunKeepaliveTemporaryFailureDoesNotCount 3.66：暂时失败不累计判死计数。
+//
+// 这是本轮修复的核心行为 —— 上游 #92/#94、workbuddy-shift R5-08 记录过的同型
+// 事故：旧实现把任何 refresh 失败都当终态，一次网络抖动连续 3 次就能把健康账号
+// 摘出池子。现在只有「业务层明确答复 RT/session 不可用」才记账。
+//
+// 用 HTML 401（APISIX/openresty 默认页）作为暂时失败样本：请求根本没到业务层，
+// token 状态未知，必须当抖动处理。
+func TestRunKeepaliveTemporaryFailureDoesNotCount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		w.Write([]byte(`<html><head><title>401 Authorization Required</title></head>` +
+			`<body><center><h1>401 Authorization Required</h1></center>` +
+			`<hr><center>openresty</center></body></html>`))
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1})
+
+	up := &upstream.Client{
+		HTTP:          srv.Client(),
+		ChatBaseCN:    srv.URL,
+		BillingBaseCN: srv.URL,
+	}
+	s := New(Config{Pool: p, Upstream: up})
+
+	// 连刷 5 轮（远超 sessionDeadThreshold=3）：一次都不该禁用。
+	for i := 0; i < 5; i++ {
+		s.RunKeepaliveNow()
+		if st, _ := p.Status("u1"); st.Disabled {
+			t.Fatalf("第 %d 轮 HTML 401（网关层拒绝）不应禁用账号: %+v", i+1, st)
+		}
+	}
+}
+
+// TestRefreshRevokedClassification IsRefreshRevoked 的判据边界。
+//
+// 表格驱动：四种业务层终态必须识别，四种暂时失败必须不识别。
+// 这条测试直接锚在上游实测报文上（两种 12153 都是本轮 curl 到的原文）。
+func TestRefreshRevokedClassification(t *testing.T) {
+	revoked := []string{
+		// 实测：我们的两个死号
+		`{"code":12153,"msg":"12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"}`,
+		// 实测：对照组（RT 自然过期）
+		`{"code":12153,"msg":"12153:refresh token is invalid"}`,
+		// sessionDeadRule 的另一条 marker
+		`{"code":12153,"msg":"Offline user session not found"}`,
+		// 措辞变体
+		`{"error":"invalid_grant","error_description":"Token has been revoked"}`,
+	}
+	for _, body := range revoked {
+		err := &upstream.Error{Kind: upstream.ErrSessionDead, Status: 401, Msg: body}
+		if !upstream.IsRefreshRevoked(err) {
+			t.Errorf("应识别为终态吊销: %s", body)
+		}
+	}
+
+	temporary := []string{
+		// 网关层拒绝：请求没到业务层
+		`<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>`,
+		`<html><body>APISIX</body></html>`,
+		// 5xx
+		`{"code":500,"msg":"internal error"}`,
+		// 空 body
+		``,
+	}
+	for _, body := range temporary {
+		status := 401
+		if strings.Contains(body, "500") {
+			status = 500
+		}
+		err := &upstream.Error{Kind: upstream.ErrSessionDead, Status: status, Msg: body}
+		if upstream.IsRefreshRevoked(err) {
+			t.Errorf("不应识别为终态（应算暂时失败）: %s", body)
+		}
+	}
+
+	// 非 *Error 也不能 panic / 误判
+	if upstream.IsRefreshRevoked(nil) {
+		t.Error("nil error 不应识别为终态")
+	}
+	if upstream.IsRefreshRevoked(io.EOF) {
+		t.Error("裸 error 不应识别为终态")
 	}
 }
 

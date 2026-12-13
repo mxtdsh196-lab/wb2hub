@@ -535,13 +535,12 @@ func recordChatMetric(s *chatStat, total time.Duration) {
 		mm.ttfbCount++
 	}
 
-	// ★3.18：先算等价积分，再落账。
-	//
-	//顺序有讲究：fillEquivCredit会更新单价估计器（notePriceObservation），
-	//必须在下面的累加读到它之前完成，否则本次请求用的是上一次的单价。
-	//但单价观测**只由 cn/global贡献**——见 noteEquivPriceObs的判据。
-	noteEquivPriceObs(s)
-	fillEquivCredit(s)
+	// ★ 等价积分与单价观测**已在本函数开头算过**（见上方 3.18 那段注释），
+	// 这里不能再算一遍：
+	//   · noteEquivPriceObs 会 notePriceObservation，**每调一次就多一个样本**，
+	//     重复调用会让 /v1/stats 的 price.samples 翻倍，EOA 被同一笔请求拉两次；
+	//   · fillEquivCredit 虽是纯赋值可重入，但跟着一起删更清楚。
+	// 值的时序仍是对的：开头的 fill 已经填好 s.equivCredit，下面的累加读的是同一份。
 
 	// token / cache / credit只在 hasUsage时累加：缺失≠0。
 	if s.hasUsage {

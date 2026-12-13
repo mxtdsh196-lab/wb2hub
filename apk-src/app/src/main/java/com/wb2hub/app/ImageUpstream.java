@@ -163,8 +163,8 @@ public final class ImageUpstream {
             //   · 内核要先有可用节点，而节点来源不由我们控制；
             //   · 外部 Clash 是**用户自己配好的、一定可用的出口**（实测 200）。
             // 选它作默认，用户装完就能出图；之后想换内核再去设置页切。
-            if (portAlive(EXTERNAL_CLASH_PORT)) {
-                return "http://127.0.0.1:" + EXTERNAL_CLASH_PORT;
+            if (portAlive(clashPort())) {
+                return clashProxyUrl();
             }
             return "";
         }
@@ -177,15 +177,93 @@ public final class ImageUpstream {
             return v;
         }
         // 内核不通 → 退回外部 Clash
-        if (portAlive(EXTERNAL_CLASH_PORT)) {
-            android.util.Log.i("WB2Hub", "kernel proxy unreachable, fallback to clash 7890");
-            return "http://127.0.0.1:" + EXTERNAL_CLASH_PORT;
+        if (portAlive(clashPort())) {
+            android.util.Log.i("WB2Hub", "kernel proxy unreachable, fallback to clash " + clashPort());
+            return clashProxyUrl();
         }
         return v; // 两个都不通：保持原样（错误信息更有针对性）
     }
 
     /** 外部 Clash 的混合端口（mihomo/clash 默认）。 */
     public static final int EXTERNAL_CLASH_PORT = 7890;
+
+    /**
+     * clashPort 用户实际配置的外部代理端口（3.63）。
+     *
+     * ★ 为什么必须可配：7890 只是 mihomo/Clash 的**默认**混合端口，不是协议规定。
+     *   用户的 Clash 完全可能开在 7891 / 7897 / 1080 / 2080，也可能自己改过。
+     *   写死常量的后果是「Clash 明明开着，App 却一直说找不到出口」——
+     *   而错误信息只会说「连不上」，完全指不到端口这一层。
+     *
+     * 存 prefs 的 "clashPort"（与 egress/proxy 同一个 wb2hub_image 文件）。
+     * 缺省 7890 保持既有行为；非法值（<1 或 >65535）也回落到 7890，
+     * 避免用户填错一个字符就让整条链路瘫掉。
+     */
+    public int clashPort() {
+        int p = prefs.getInt("clashPort", EXTERNAL_CLASH_PORT);
+        if (p < 1 || p > 65535) {
+            return EXTERNAL_CLASH_PORT;
+        }
+        return p;
+    }
+
+    /**
+     * clashPortStatic 读端口的静态入口（设置页在还没拿到实例时用）。
+     *
+     * 为什么需要：端口是**全局配置**，而设置页可能在内核/上游实例未创建时就要
+     * 显示它（比如用户一进来就点端口按钮）。用实例方法会逼调用方先拿实例，
+     * 拿不到就 NPE —— 这正是第一次编译失败的原因。
+     * 同一份存储、同一套校验，不另立真源。
+     */
+    public static int clashPortStatic(Context ctx) {
+        android.content.SharedPreferences p = ctx.getApplicationContext()
+            .getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE);
+        int v = p.getInt("clashPort", EXTERNAL_CLASH_PORT);
+        if (v < 1 || v > 65535) {
+            return EXTERNAL_CLASH_PORT;
+        }
+        return v;
+    }
+/** setClashPortStatic 静态写入口（设置页用），语义与实例版一致。 */
+    public static void setClashPortStatic(Context ctx, int port) {
+        if (port < 1 || port > 65535) {
+            return;
+        }
+        ctx.getApplicationContext()
+            .getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE)
+            .edit().putInt("clashPort", port).commit();
+    }
+
+    /**
+     * kernelEnabledStatic 读内核开关的静态入口（3.64）。
+     *
+     * ★ 为什么必须有不依赖实例的读法：设置页原来写的是
+     *   `kk == null || kk.isEnabled()` —— `||` 短路，kk 为 null 时压根不调
+     *   isEnabled()，于是「网关服务还没起」被当成「内核已启用」显示。
+     *   用户明明关了，重开 App 却看到开关在「启用」，以为没保存。
+     *
+     * 注意存储位置是 **wb2hub_kernel**（ProxyKernel.PREF），不是 wb2hub_image。
+     * 两者不能混：混了就变成两个真源，改一处另一处不生效。
+     */
+    public static boolean kernelEnabledStatic(Context ctx) {
+        return ctx.getApplicationContext()
+            .getSharedPreferences("wb2hub_kernel", Context.MODE_PRIVATE)
+            .getBoolean("enabled", true);
+    }
+
+    /** setClashPort 保存用户填的外部代理端口；非法值忽略。 */
+    public void setClashPort(int p) {
+        if (p < 1 || p > 65535) {
+            return;
+        }
+        // 与 enabled 同理用 commit：这是「改完必须活到下次启动」的设置。
+        prefs.edit().putInt("clashPort", p).commit();
+    }
+
+    /** clashProxyUrl 按当前端口拼出外部代理地址。 */
+    public String clashProxyUrl() {
+        return "http://127.0.0.1:" + clashPort();
+    }
 
     /**
      * portAlive 探测本机端口是否可连（TCP 建连，不读数据）。

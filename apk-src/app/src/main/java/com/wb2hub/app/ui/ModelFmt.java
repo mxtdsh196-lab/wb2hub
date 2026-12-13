@@ -33,6 +33,45 @@ public final class ModelFmt {
             double r = Json.dbl(m, "credit_rate", 0);
             return r <= 0 ? "免费" : "×" + trim(r);
         }
+        // ★3.83：小浣熊/LobsterAI 的倍率字段。
+        //
+        // 后端 xhxModelEntries 发的是 billing_multiplier（标价）与
+        // billing_effective_multiplier（优惠后实际扣费）。
+        // 之前这里只认 credit_rate/credits，于是这两个域的卡片**没有倍率行**
+        // —— 模型元数据明明取到了、后端也发了，纯粹是前端不认识字段名。
+        //
+        // 显示规则（有优惠时把两个数都给出，否则用户看不出 0.8 是"便宜了"）：
+        //   billing_status == "discount" → "×0.8（原价×1·限时优惠）"
+        //   否则                          → "×0.8"
+        // ★3.85：LobsterAI 的倍率字段是 cost_multiplier。
+        //
+        // 后端 lobsterai.Model 的 json tag 就是 cost_multiplier（实测
+        // deepseek-flash=0.05、kimi-k3.1-pro=0.88），但这里原先只认
+        // billing_* 与 credit_rate，于是这个域的卡片**没有倍率行**。
+        //
+        // 显示成「×0.05」而不是「0.05 折」：与 billing_* 的写法保持一致，
+        // 用户不用为不同域记两套口径。
+        if (m.containsKey("cost_multiplier")) {
+            double cm = Json.dbl(m, "cost_multiplier", 0);
+            if (cm <= 0) return "";
+            return "×" + trim(cm);
+        }
+        if (m.containsKey("billing_multiplier") || m.containsKey("billing_effective_multiplier")) {
+            double base = Json.dbl(m, "billing_multiplier", 0);
+            double eff = Json.dbl(m, "billing_effective_multiplier", 0);
+            if (eff <= 0) eff = base;
+            if (eff <= 0 && base <= 0) {
+                // 两个都是 0/缺省：不明说"免费"——0 更可能是没取到
+                return "";
+            }
+            String note = Json.str(m, "billing_note", "");
+            String effS = "×" + trim(eff);
+            if (base > 0 && eff > 0 && eff < base) {
+                String tail = (note == null || note.trim().isEmpty()) ? "优惠" : note.trim();
+                return effS + "（原价×" + trim(base) + "·" + tail + "）";
+            }
+            return effS;
+        }
         String cr = Json.str(m, "credits", "");
         cr = cr == null ? "" : cr.trim();
         if (cr.isEmpty()) return "";

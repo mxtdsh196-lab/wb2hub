@@ -91,6 +91,12 @@ func (h *Handler) imagesAdminProxy(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/admin/images")
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = "/v1/admin" + p
+	// ★ 管理接口要用 **app_key**，不是生图那个 api_key：上游把 /v1/admin/* 和
+	// /v1/images/* 分给两套密钥校验。用错会恒 401，而客户端只看到
+	// 「鉴权失败（HTTP 401）」，很容易误判成网关自己的 key 配错了。
+	if k := strings.TrimSpace(h.cfg.Images.AppKey); k != "" {
+		r2.Header.Set("Authorization", "Bearer "+k)
+	}
 	h.imagesProxy(w, r2)
 }
 

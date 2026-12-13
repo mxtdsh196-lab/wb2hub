@@ -62,9 +62,45 @@ func (h *Handler) minimaxChat(ctx context.Context, w http.ResponseWriter,
 		}
 	}
 
+	// 3.69 tool channel (prompt-level adaptation, same shape as monkeycode).
+	//
+	// Why prompt: minimax msg_content carries plain text only; the session/message
+	// bodies have no tools field, so OpenAI tools would be silently dropped.
+	// But the model CAN follow the format - measured 2026-12-11: once told not to
+	// execute anything itself, it emits the marker verbatim, and TTFB drops from
+	// 45s to 3.6s (skipping the whole agent tool-chain startup).
+	//
+	// Why only when tools are present: plain chat keeps the agent's built-in
+	// search/exec ability - that is minimax's own feature. Disabling it always
+	// would demote this realm to a plain LLM. Only switch to text mode when the
+	// client explicitly asks for tools.
+	tools := parseOpenAITools(body)
+	bufferTools := len(tools) > 0
+	if bufferTools {
+		// 用 minimax 专用提示（带硬禁令），不用 monkeycode 那个软措辞版本。
+		// 实测：软措辞下模型会自己联网搜，tool_calls 永远为空。详见
+		// minimax_tools_prompt.go 头注的两组对照数据。
+		prompt = minimaxToolsPrompt(tools) + "\n\n" + prompt
+	}
+
 	sink := newMinimaxSink(w, model, stream)
 	cli := &minimax.Client{}
-	err = h.minimaxTurn(ctx, cli, cred, model, prompt, sink)
+
+	// With tools we must buffer the whole turn before deciding "text or tool call":
+	// we only know it is a call after the full JSON arrives, and a frame once sent
+	// cannot be recalled (the JSON would show up as user-visible text).
+	var toolBuf strings.Builder
+	onText := func(txt string) {
+		if bufferTools {
+			toolBuf.WriteString(txt)
+			return
+		}
+		if sink.err == nil {
+			sink.err = sink.emitDelta(txt)
+		}
+	}
+
+	err = h.minimaxTurnWith(ctx, cli, cred, model, prompt, sink, onText)
 
 	// 401 后先续期重放一次，再判 session_dead（与 qoder 同纪律，见
 	// qoder_handler.go 的 post-401 注释：一次误判就能把一个可自愈的号禁用掉）。
@@ -112,6 +148,34 @@ func (h *Handler) minimaxChat(ctx context.Context, w http.ResponseWriter,
 		}
 		return err // 传输层错误：交主循环走 transport 抖动换号分支
 	}
+
+	// 3.69: with tools we buffered the whole turn - decide now.
+	//
+	// Two outcomes only:
+	//   parsed && len(calls)>0 -> emit tool_calls frames, finish_reason=tool_calls
+	//   anything else          -> treat the buffer as plain text
+	//
+	// Why "anything else" falls back to text instead of erroring: a model that
+	// broke the format still produced something the user can read. Pretending it
+	// was a tool call would be worse - the client would execute a tool with
+	// arguments we guessed. Same discipline as monkeycode_tools.go.
+	if bufferTools {
+		calls, ok := parseMCToolCalls(toolBuf.String())
+		if ok && len(calls) > 0 {
+			if sink.err == nil {
+				sink.err = sink.emitToolCalls(calls)
+			}
+			sink.finishToolCalls(sink.used)
+			return sink.err
+		}
+		// Not a call: flush the buffer as normal text so the user still sees it.
+		if text := toolBuf.String(); text != "" {
+			if sink.err == nil {
+				sink.err = sink.emitDelta(text)
+			}
+		}
+	}
+
 	sink.finish()
 	return nil
 }
@@ -119,18 +183,39 @@ func (h *Handler) minimaxChat(ctx context.Context, w http.ResponseWriter,
 // minimaxTurn 建会话 + 发消息一次回合。
 func (h *Handler) minimaxTurn(ctx context.Context, cli *minimax.Client,
 	cred minimax.Credential, model, prompt string, sink *minimaxSink) error {
+	// onChunk has no error channel (the minimax callback is func(string)), so write
+	// failures are parked on sink and judged by the caller after the turn ends.
+	return h.minimaxTurnWith(ctx, cli, cred, model, prompt, sink, func(txt string) {
+		if sink.err == nil {
+			sink.err = sink.emitDelta(txt)
+		}
+	})
+}
+
+// minimaxTurnWith is minimaxTurn with "what to do with each text chunk" injected.
+//
+// 3.69 extracted this variant for exactly one reason: the tool channel needs to
+// buffer first and decide later. With tools we cannot stream frames as chunks
+// arrive (the JSON would be rendered as body text); we must collect the whole
+// turn and then choose between emitting text and emitting tool_calls.
+// Injecting onText is the smallest possible change - the alternative would be a
+// bufferTools branch inside minimaxTurn, which would make the plain-chat path
+// pay for a check it never needs.
+func (h *Handler) minimaxTurnWith(ctx context.Context, cli *minimax.Client,
+	cred minimax.Credential, model, prompt string, sink *minimaxSink,
+	onText func(string)) error {
 
 	sid, err := cli.CreateSession(ctx, cred, cred.AgentID, model)
 	if err != nil {
 		return err
 	}
-	// onChunk没有回传错误的通道（minimax包的回调签名是 func(string)），
-	//所以写失败记在 sink上，回合结束后由调用方判断。
-	_, err = cli.SendMessage(ctx, cred, sid, prompt, func(txt string) {
-		if sink.err == nil {
-			sink.err = sink.emitDelta(txt)
-		}
-	})
+	// 3.69: 把上游上报的用量交给 sink，finish() 时输出成 usage 块。
+	// 之前这里丢掉返回值，导致 usage 永远为空（consumeSSE 虽然解析了，但没人接）。
+	res, err := cli.SendMessage(ctx, cred, sid, prompt, onText)
+	if res != nil {
+		sink.used = res.Used
+		sink.size = res.Size
+	}
 	if err != nil {
 		return err
 	}
@@ -278,6 +363,13 @@ type minimaxSink struct {
 	// reasoning 思考链累积（只有 monkeycode 域会填：它的上游把推理作为
 	// agent_thought_chunk 单独推下来）。非流式收尾时写进 message.reasoning_content。
 	reasoning strings.Builder
+	// used / size 上游上报的上下文用量（3.69）。
+	//
+	// 由调用方在回合结束后写入（值来自 StreamResult.Used/Size），
+	// finish() 时输出成 OpenAI 的 usage 块。此前这两个数被 consumeSSE
+	// 丢掉，客户端完全看不到用量。
+	used int
+	size int
 }
 
 func newMinimaxSink(w http.ResponseWriter, model string, stream bool) *minimaxSink {
@@ -338,23 +430,23 @@ func (s *minimaxSink) writeFrame(v any) error {
 //
 // 非流式不逐帧写，只累积，由 finish 一次性塞进 message。
 func (s *minimaxSink) emitReasoningDelta(txt string) error {
-if txt == "" {
-return nil
-}
-s.reasoning.WriteString(txt)
-if !s.stream {
-return nil
-}
-s.ensureHead()
-return s.writeFrame(map[string]any{
-"object": "chat.completion.chunk",
-"model":  s.model,
-"choices": []any{map[string]any{
-"index":         0,
-"delta":         map[string]any{"reasoning_content": txt},
-"finish_reason": nil,
-}},
-})
+	if txt == "" {
+		return nil
+	}
+	s.reasoning.WriteString(txt)
+	if !s.stream {
+		return nil
+	}
+	s.ensureHead()
+	return s.writeFrame(map[string]any{
+		"object": "chat.completion.chunk",
+		"model":  s.model,
+		"choices": []any{map[string]any{
+			"index":         0,
+			"delta":         map[string]any{"reasoning_content": txt},
+			"finish_reason": nil,
+		}},
+	})
 }
 
 // emitToolCalls 输出一次工具调用。
@@ -448,22 +540,28 @@ func (s *minimaxSink) finishToolCalls(used int) {
 //
 // 有思考链时才加 reasoning_content（无则不加键：minimax 等域不应凭空多出一个空字段）。
 func (s *minimaxSink) assistantMessage() map[string]any {
-msg := map[string]any{"role": "assistant", "content": s.content.String()}
-if s.reasoning.Len() > 0 {
-msg["reasoning_content"] = s.reasoning.String()
-}
-return msg
+	msg := map[string]any{"role": "assistant", "content": s.content.String()}
+	if s.reasoning.Len() > 0 {
+		msg["reasoning_content"] = s.reasoning.String()
+	}
+	return msg
 }
 
 // finish 收尾：流式补 finish 帧 + [DONE]；非流式一次性写 JSON。
 func (s *minimaxSink) finish() {
 	if s.stream {
 		s.ensureHead()
-		_ = s.writeFrame(map[string]any{
+		// 3.69：流式也要带 usage。OpenAI 的约定是「最后一个带 finish_reason 的
+		// chunk 里附 usage」，客户端（含 Operit 的用量统计）按这个位置读。
+		last := map[string]any{
 			"object":  "chat.completion.chunk",
 			"model":   s.model,
 			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
-		})
+		}
+		if u := s.usageBlock(); u != nil {
+			last["usage"] = u
+		}
+		_ = s.writeFrame(last)
 		_, _ = s.w.Write([]byte("data: [DONE]\n\n"))
 		if s.canFlush {
 			s.flusher.Flush()
@@ -480,7 +578,34 @@ func (s *minimaxSink) finish() {
 			"finish_reason": "stop",
 		}},
 	}
+	if u := s.usageBlock(); u != nil {
+		resp["usage"] = u
+	}
 	s.w.Header().Set("Content-Type", "application/json")
 	s.w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(s.w).Encode(resp)
+}
+
+// usageBlock 组装 OpenAI 形态的 usage（无数据时返回 nil，不写空对象）。
+//
+// 口径说明（改之前先读）：
+//
+//	total_tokens         = 上游 used（本回合上下文占用量）
+//	minimax_context_size = 上游 size（上下文窗口上限，**不是**用量）
+//
+// 不拆 prompt_tokens / completion_tokens：上游只给 used/size 两个数，
+// 拆不出来。编一个出来会让客户端以为看到了精确计费 —— 与 finishToolCalls
+// 的既有取舍保持一致（那里也只填 total_tokens）。
+//
+// size 用非标准字段透出而不是丢掉：排障时「用量 35k / 窗口 1M」比单看
+// 35k 有用得多，而且客户端不认这个键也无害。
+func (s *minimaxSink) usageBlock() map[string]any {
+	if s.used <= 0 {
+		return nil
+	}
+	u := map[string]any{"total_tokens": s.used}
+	if s.size > 0 {
+		u["minimax_context_size"] = s.size
+	}
+	return u
 }

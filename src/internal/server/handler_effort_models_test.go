@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 	"reflect"
 	"testing"
 
@@ -15,9 +16,11 @@ func TestModelListEffortFieldsNoCNEmpty(t *testing.T) {
 	resetModelsCache()
 	h := NewHandler(Config{Pool: testPoolWith(), Upstream: upstream.New(), GlobalEnabled: false})
 
-	got := h.modelList()
+	// ★只看 cn: 前缀：其它域（minimax/trae/xiaohuanxiong/lobsterai）的静态兜底
+	// 模型常驻存在，不属于本用例的断言范围。
+	got := modelsOfRealm(h.modelList(), "cn")
 	if len(got) != 0 {
-		t.Fatalf("no CN account: modelList=%v want empty (pure dynamic, no static fallback)", got)
+		t.Fatalf("no CN account: cn models=%v want empty (pure dynamic, no static fallback)", got)
 	}
 }
 
@@ -141,4 +144,22 @@ func TestModelsEndpointFullJSONLockExistingKeys(t *testing.T) {
 			}
 		}
 	}
+}
+
+// modelsOfRealm 从全量模型列表里筛出某个域（按 id 前缀）的条目。
+//
+// ★为什么需要它：modelList() 返回**所有已启用域**的模型，包括
+// minimax / trae / xiaohuanxiong / lobsterai 这些有静态兜底的域。
+// 测试若直接对全量列表断言长度，一旦新增一个域就会误报
+// （3.77 加两个域时确实撞上了）。
+//
+// 断言应该锚在「本域行为」上，而不是「全局列表里恰好有几个」。
+func modelsOfRealm(list []map[string]any, prefix string) []map[string]any {
+	out := make([]map[string]any, 0, len(list))
+	for _, m := range list {
+		if id, ok := m["id"].(string); ok && strings.HasPrefix(id, prefix+":") {
+			out = append(out, m)
+		}
+	}
+	return out
 }

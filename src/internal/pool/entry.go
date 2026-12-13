@@ -556,7 +556,14 @@ const (
 
 // defaultSoftRateMax 软冷却指数退避的默认封顶：softRateMax 未注入（<=0）时按此值算，
 // 避免测试/裸用池时退避无上限。
-const defaultSoftRateMax = 2 * time.Hour
+//
+// ★3.78：2h → 24h。理由与 upstream.retryAfterSanity 同一处：
+// 这个值同时是**上游明示时长的截断帽**（cappedSoftUntilLocked 用它算 cap），
+// 所以 2h 会把「明日 00:00 重置」截成 2 小时，然后每隔 2 小时撞一次墙。
+//
+// 指数退避本身的封顶也一起放宽：连续限流时 2h 封顶意味着永远停在 2h，
+// 而真实的高频滥用场景需要更长的冷静期。
+const defaultSoftRateMax = 24 * time.Hour
 
 // 11102「该后端无此模型」负缓存的退避参数（吸收 model_blocks.py 语义，复用 modelCooldowns
 // 机制承载）。首次命中冷却 6h，半开到期放行重试；再命中按 Hits 指数退避（×2^min(hits-1,6)），

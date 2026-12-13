@@ -145,7 +145,10 @@ public class ModelDetailPage extends Page {
         LinearLayout cap = detailCard(c, "能力");
         addRow(cap, "图片输入", yesNo(Json.bool(m, "supports_images", false)));
         addRow(cap, "推理", yesNo(Json.bool(m, "supports_reasoning", false)));
-        addRow(cap, "工具调用", yesNo(Json.bool(m, "supports_tool_call", false)));
+        // ★3.83：字段名是 supports_tools（后端发的就是它）。
+        // 读 supports_tool_call 是个不存在的字段 —— 详情页会一直显示「不支持」。
+        addRow(cap, "工具调用", yesNo(
+            Json.bool(m, "supports_tools", false) || Json.bool(m, "supports_tool_call", false)));
         body.addView(cap);
 
         // 路由（仅虚拟路由模型）
@@ -209,10 +212,17 @@ public class ModelDetailPage extends Page {
         }
 
         // 其余原始字段（兜底：网关以后加字段这里自动出现，不用改代码）
+        // ★3.83：把已在上面结构化展示过的字段都排掉，避免详情页
+        // 底部又冒出一堆重复的 JSON 原始键。
         Set<String> shown = new HashSet<>(Arrays.asList(
             "id", "name", "description", "context_length", "max_output_tokens",
             "supports_images", "supports_reasoning", "supports_tool_call",
+            "supports_tools",
             "credit_rate", "credits", "rotate_models", "rotate_strategy",
+            // 3.83 小浣熊/LobsterAI 倍率与计费（已由 ModelFmt.rate 统一渲染）
+            "billing_multiplier", "billing_effective_multiplier",
+            "billing_status", "billing_note", "billing_category",
+            "tags", "xhx_source",
             "vendor", "owned_by"));
         List<String> rest = new ArrayList<>();
         for (Map.Entry<String, Object> e : m.entrySet()) {

@@ -26,10 +26,14 @@ import (
 type fakeTaskLedger struct {
 	runs  map[string]taskledger.Run
 	retry map[string]taskledger.RetryState
+	slots map[string]string
 }
 
 func (f *fakeTaskLedger) Runs() map[string]taskledger.Run               { return f.runs }
 func (f *fakeTaskLedger) RetryStates() map[string]taskledger.RetryState { return f.retry }
+
+// LastSlots 3.61 新增的只读视图；fake 里给 nil（不关心时）也能工作。
+func (f *fakeTaskLedger) LastSlots() map[string]string { return f.slots }
 
 // ledgerRun 造一条台账记录。
 func ledgerRun(kind, trigger string, ok, fail int, finished time.Time) taskledger.Run {

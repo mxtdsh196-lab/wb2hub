@@ -50,9 +50,12 @@ public final class Design {
             0xFFE4DCC8, 0x14000000, 0xF7FFFDF8, 0xFFF5F1E7,
             0xFFF5F1E7, 0xFF3B5BDB, 0xFF0B7A57, 0xFFC2410C,
             0xFF5F3DC4, 0xFF0B7285, 0xFFB01B4F,
-            0xFF3F6212, 0xFF7A5B0B,
-            0xFF12617A,
-        };
+0xFF3F6212,0xFF7A5B0B,
+0xFF12617A,
+0xFF8E24AA,
+0xFF1B7F79,
+0xFFB35900,
+ };
             // [1] 暗色
             //   ⚠️ 索引 22/23 是 TEXT_TERTIARY() / TEXT_ON_ACCENT() —— 注意**声明顺序**
             //   与直觉相反：TERTIARY 在 ON_ACCENT 之前（见文件上方常量声明）。
@@ -68,9 +71,12 @@ public final class Design {
                 0xFF3A3532, 0x1AFFFFFF, 0xF71C1917, 0xFF221E1C,
                 0xFF34302D, 0xFF8FA5FF, 0xFF5FD3A6, 0xFFFFA06B,
                 0xFFB79CFF, 0xFF6FD3E0, 0xFFFF9EB8,
-                0xFFA8CC5A, 0xFFE0BE62,
-                0xFF7FD4E8,
-            };
+0xFFA8CC5A,0xFFE0BE62,
+0xFF7FD4E8,
+0xFFCE93D8,
+0xFF6FD9D0,
+0xFFE8A857,
+ };
         }
 
     /** pick 按当前明暗取色（**不要**再把这些值当编译期常量用）。 */
@@ -192,7 +198,27 @@ public final class Design {
     // REALM_QODER_INTL() Qoder 国际站（qoder.com / api1.qoder.sh）域色。
     //   与 REALM_QODER() 同色相家族（青），略偏蓝、明度更深：同一产品的两个站，
     //   网格里要能看出“是一家”，又不能看成同一个（模型清单与额度政策都不同）。
-    public static int REALM_QODER_INTL() { return pick(37); }  // 0xFF12617A / dark 0xFF7FD4E8
+public static int REALM_QODER_INTL() { return pick(37); } //0xFF12617A / dark0xFF7FD4E8
+ // REALM_OPENAI_COMPAT() openai-compat实例的域色（3.76）。
+ //
+ //为什么用紫色系：前七色（靛蓝/绿/橙/紫/青/玫红/黄绿/暗金/蓝青）已占满，
+ //这是第8个独立色相。它与 trae的紫（0xFF5F3DC4，偏蓝紫）差在明度与
+ //饱和：本色调更亮更粉（0xFF8E24AA），8dp色点上仍能分。
+ //
+ // ★所有 openai-compat实例**共用这一个颜色**：它们的数量是配置决定的，
+ //每实例一色既不可能枚举、也没必要区分 ——用户看标签文字即可。
+ public static int REALM_OPENAI_COMPAT() { return pick(38); } //0xFF8E24AA / dark0xFFCE93D8
+ // REALM_XIAOHUANXIONG() 商汤小浣熊域色（3.77）。
+ //
+ // 青绿系（0xFF1B7F79）：与 qoder 的青（0xFF0B7285）差在绿度——
+ // 小浣熊偏绿，qoder 偏蓝，8dp 色点上仍能分。
+ public static int REALM_XIAOHUANXIONG() { return pick(39); } // 0xFF1B7F79 / dark 0xFF6FD9D0
+
+ // REALM_LOBSTERAI() 有道龙虾域色（3.77）。
+ //
+ // 琥珀橙（0xFFB35900）：与 codearts 的橙（0xFFC2410C）差在明度与饱和——
+ // 龙虾更暗更黄（琥珀），codearts 更亮更红。两者同属暖色，靠明度区分。
+ public static int REALM_LOBSTERAI() { return pick(40); } // 0xFFB35900 / dark 0xFFE8A857
 
     // ── 尺寸（dp/sp，调用方经 Ui.dp()/sp() 换算）────────────────────────────
     public static final float RADIUS_CARD   = 16f;

@@ -95,6 +95,26 @@ func (c *Client) FetchGlobalModelInfos(a *auth.Auth) []ModelInfo {
 	return infos
 }
 
+// cachedGlobalModels 读取当前成功缓存（不清空、不探测）。
+//
+// 3.72 新增：给 stale-while-error 用 —— 探测失败但有旧值时，直接把旧值返回，
+// 让客户端无感。读的时候顺便判断是否已过期：过期也照返回（宁可旧，不要空），
+// 因为下一次请求会再触发探测。
+func (c *Client) cachedGlobalModels() ([]string, []ModelInfo) {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if len(c.globalModels.names) == 0 && len(c.globalModels.infos) == 0 {
+		return nil, nil
+	}
+	// 拷贝一份再返回：调用方可能持有引用，不能把内部切片直接交出去
+	// （缓存会被后续探测整体替换，共享底层数组会出现「读到一半变了」）。
+	names := make([]string, len(c.globalModels.names))
+	copy(names, c.globalModels.names)
+	infos := make([]ModelInfo, len(c.globalModels.infos))
+	copy(infos, c.globalModels.infos)
+	return names, infos
+}
+
 // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
 // 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；一切失败 = nil（不回落静态）。
 // infos 仅对象形态成功探测时非 nil。
@@ -111,20 +131,58 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 		return names, infos
 	}
 	if !c.globalModels.lastFail.IsZero() && time.Since(c.globalModels.lastFail) < globalModelsFailCooldown {
-		// 负缓存冷却期内：避免反复打上游，直接按失败处理（无静态回落）。
+		// 负缓存冷却期内：避免反复打上游。
+		//
+		// ★ 3.72：冷却期内**也返回旧缓存**（如果有）。原来这里直接 return nil，
+		// 于是「一次网络抖动」在接下来 5 分钟里持续表现为「整域消失」——
+		// 而实际上上游早就恢复了，用户只是被我们自己的负缓存挡住。
+		oldN, oldI := len(c.globalModels.names), len(c.globalModels.infos)
 		c.globalModels.Unlock()
+		if oldN > 0 || oldI > 0 {
+			return c.cachedGlobalModels()
+		}
 		return nil, nil
 	}
 	c.globalModels.Unlock()
 
 	names, infos, efforts, defaults, err := c.probeGlobalModels(a)
 	if err != nil || len(names) == 0 {
-		// 探测失败：负缓存 + 返回 nil（effort 桶不写，prepareBody 走 globalEffortMap 静态兜底）。
+		// ★ 探测失败必须留痕（3.65）。
+		//
+		// 原来这里完全静默：只记负缓存、返回 nil。结果是「模型广场里 global 全没了」
+		// 却查不到任何原因 —— 看不出是没号、是被开关挡住、还是上游/UA 变了。
+		// 实测就踩过：4 个 global 账号全健康、chat 200 正常，唯独模型列表是 0，
+		// 而日志一片安静。
+		if err != nil {
+			log.Printf("WARN: [models] global 探测失败: %v", err)
+		} else {
+			log.Printf("WARN: [models] global 探测返回空名单（err=nil）")
+		}
+		// ★ 3.72：**stale-while-error** —— 失败时保留旧值，绝不清空缓存。
+		//
+		// 原来这里 `names = nil` 把缓存抹掉，于是「网络抖一下」等于「整域消失
+		// 5 分钟」（负缓存期）。实测事故（2026-12-11 15:59）：
+		//
+		//	WARN: [models] global 探测失败: Get ".../v3/config": EOF
+		//	→ /v1/models 从 128 掉到 66，global(33) + qoder(15) + qoder-intl(18) 全没
+		//	→ 而 15 秒后 curl 同一 URL 是 200（网络已恢复）
+		//	→ 用户却要等满 5 分钟负缓存才能再看到
+		//
+		// 更糟的是「探测失败」和「上游真的没模型了」在代码里是同一个分支，
+		// 清空缓存等于把前者当成后者。而前者是绝大多数情况。
+		//
+		// 保留旧值的语义：宁可给用户看 1 小时前的模型列表，也不要给空列表 ——
+		// 模型上下线是低频事件，旧 5 分钟完全无害；空列表却会让用户以为账号挂了。
 		c.globalModels.Lock()
+		oldN, oldI := len(c.globalModels.names), len(c.globalModels.infos)
 		c.globalModels.lastFail = time.Now()
-		c.globalModels.names = nil
-		c.globalModels.infos = nil
+		// names/infos 保持不动（不清空）。
 		c.globalModels.Unlock()
+		if oldN > 0 || oldI > 0 {
+			log.Printf("WARN: [models] global 探测失败但保留旧缓存 %d 个模型（stale-while-error）", oldN)
+			// 有旧值：照常返回旧值，客户端无感。
+			return c.cachedGlobalModels()
+		}
 		return nil, nil
 	}
 	// global 域 effort 能力：探测下发的 supportedEfforts/defaultEffort 权威写入 global 桶

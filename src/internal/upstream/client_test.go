@@ -355,6 +355,55 @@ func TestParseRateReset(t *testing.T) {
 	}
 }
 
+// TestParseRateResetRelative 相对时长形态（3.77）。
+//
+// 为什么要单列：用户反馈「冷却时间应该用上游实际值」。上游大量限流文案给的
+// 是**相对时长**（"30 秒后重试"），而旧实现只认绝对时刻，于是这类响应全部
+// 落到有界退避（600s 起点、指数翻倍）——「上游说等 30 秒」被网关放大成
+// 十几分钟，用户看到的就是"号莫名其妙长时间不可用"。
+//
+// 断言锚在**时长**而不是墙钟：相对形态的本质是 now+delta，用 delta 比较
+// 才不会在测试运行时偶发漂移。
+func TestParseRateResetRelative(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want time.Duration // 0 = 期望解析失败
+	}{
+		{"中文秒", `{"code":200108,"msg":"请求过于频繁，请 30 秒后重试"}`, 30 * time.Second},
+		{"中文分钟", `{"code":200108,"msg":"请 5 分钟后重试"}`, 5 * time.Minute},
+		{"中文小时", `{"code":200109,"msg":"临时限制使用，2 小时后重试"}`, 2 * time.Hour},
+		{"英文秒", `{"error":{"message":"Rate limit exceeded, try again in 45s"}}`, 45 * time.Second},
+		{"英文分钟", `{"message":"Too many requests, retry in 3 minutes"}`, 3 * time.Minute},
+		{"英文hours", `{"message":"temporarily restricted, try again in 1 hour"}`, time.Hour},
+		// 反例：普通正文里的数字不能被误吃
+		{"正文数字不误判", `{"message":"max_tokens 8192 exceeded"}`, 0},
+		{"仅单位无数字", `{"message":"请稍后重试"}`, 0},
+		// 上限：超过 2h 的相对值应被拒（回落有界退避），避免把健康号冷藏
+		{"超上限拒绝 24h外", `{"message":"请 30 小时后重试"}`, 0},
+		// ★3.78：24h 以内的必须放行 —— 上游确实存在这种量级的冷却窗口。
+		{"24小时放行", `{"message":"请 24 小时后重试"}`, 24 * time.Hour},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := ParseRateReset(c.body)
+			if c.want == 0 {
+				if ok {
+					t.Fatalf("应解析失败，实际得到 %v", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("解析失败，期望 %v（body=%s）", c.want, c.body)
+			}
+			// 容差 ±3s：now 取在解析前后，且 time.Now 有两个调用点。
+			if d := time.Until(got); d < c.want-3*time.Second || d > c.want+3*time.Second {
+				t.Errorf("时长=%v want %v（偏差过大）body=%s", d, c.want, c.body)
+			}
+		})
+	}
+}
+
 type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

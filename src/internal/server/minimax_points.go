@@ -109,6 +109,29 @@ func (h *Handler) accountsWithSigninPoints() any {
 			}
 			m["signin_day_no"] = e.DayNo
 			m["signin_claimed_today"] = e.Claimed
+		case "xiaohuanxiong":
+			// ★3.81：小浣熊是积分制（对话按 token 扣分），余额是用户唯一
+			// 能判断「这个号还能不能用」的依据，必须透出。
+			// daily/reward 分开给 —— 每日那部分会过期，用户最关心它。
+			if e, has := xhxPointsLoad(uid, pointsTTL); has {
+				if e.HasBalance {
+					m["signin_balance"] = e.Available
+					m["signin_daily"] = e.Daily
+					m["signin_reward"] = e.Reward
+				}
+				if e.HasClaimed {
+					m["signin_claimed_today"] = e.Claimed
+				}
+			}
+		case "lobsterai":
+			if e, has := lobPointsLoad(uid, pointsTTL); has {
+				if e.HasBalance {
+					m["signin_balance"] = e.Credits
+				}
+				if e.HasClaimed {
+					m["signin_claimed_today"] = e.Claimed
+				}
+			}
 		case "monkeycode", "monkeycode-intl":
 			// 3.45：本域没有“今日签到积分”这一说 —— 卡片要的是**积分余额**（/wallet）。
 			// 缓存由余额接口 / 签到动作写入；从没读过的号不写字段，面板显示「—」，

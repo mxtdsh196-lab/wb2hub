@@ -432,6 +432,38 @@ public final class GatewayApi {
             Json.kv("password", password == null ? "" : password))));
     }
 
+    /**
+     * xhxImport POST /admin/xiaohuanxiong/import — 用 token 导入小浣熊账号（3.77）。
+     *
+     * 这个域没有 OAuth：认证就是网页会话里的 JWT（Cookie xhx_token）。
+     * 服务端落盘前会先打 /auth/v1/user_info 验它，无效直接拒收。
+     *
+     * refresh 留空时服务端会把 token 本身当 refresh 用（实测两者是同一个 JWT）。
+     */
+    public Map<String, Object> xhxImport(String token, String refresh) throws ApiException {
+        return Json.obj(post("/admin/xiaohuanxiong/import", Json.object(
+            Json.kv("token", token == null ? "" : token),
+            Json.kv("refresh_token", refresh == null ? "" : refresh))));
+    }
+
+    /**
+     * lobImport POST /admin/lobsterai/import — 用 token 导入 LobsterAI 账号（3.77）。
+     *
+     * ★续期要五个归因字段（refresh_token / first_keyfrom / latest_keyfrom /
+     * uuid / user_id）。只贴 token 也能用，但到期必须重新导入。
+     * 服务端会返回 can_refresh 告知是否具备自动续期能力。
+     */
+    public Map<String, Object> lobImport(String token, String refresh,
+                                         String uuid, String first, String latest)
+        throws ApiException {
+        return Json.obj(post("/admin/lobsterai/import", Json.object(
+            Json.kv("token", token == null ? "" : token),
+            Json.kv("refresh_token", refresh == null ? "" : refresh),
+            Json.kv("uuid", uuid == null ? "" : uuid),
+            Json.kv("first_keyfrom", first == null ? "" : first),
+            Json.kv("latest_keyfrom", latest == null ? "" : latest))));
+    }
+
     /** minimaxLoginStatus GET /admin/login/minimax/status — 最近一次 MiniMax 登录结果。 */
     public Map<String, Object> minimaxLoginStatus() throws ApiException {
         return Json.obj(get("/admin/login/minimax/status", null));

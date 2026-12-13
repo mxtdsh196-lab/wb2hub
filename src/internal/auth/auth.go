@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/logfmt"
+	rl "workbuddy2api/internal/realm" //别名：SetRealmForLogin的参数名就叫 realm，会遮蔽包名
 )
 
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
@@ -68,9 +69,45 @@ type Auth struct {
 	// cookie + email + password(可选) + base(cn/intl) + uid/nickname + image_id。
 	// 同 minimax/qoder 模式：整段原始 JSON 存着，由 monkeycode 包自己解析。
 	//
-	// ★本域认证是浏览器 Cookie（服务端 Redis session，固定 TTL 不滑动、无 refresh），
-	// password 仅用于 Cookie 失效后自动换新会话。
+	// ★本域认证是浏览器 Cookie（服务端 Redis session，固定 TTL不滑动、无 refresh），
+	// password仅用于 Cookie失效后自动换新会话。
 	monkeycode json.RawMessage
+
+	// openaicompat通用 OpenAI兼容上游的续期附加字段（3.75）。
+	//
+	//存的形态：{"extra":{"uuid":"...","firstKeyfrom":"...",...}}
+	//
+	//为什么需要单独一段：有些平台的 refresh **不是只带 refresh_token就够**。
+	// LobsterAI必须同时回传 uuid / firstKeyfrom / latestKeyfrom（登录时客户端
+	//生成），缺一个就续期失败、只能重登。而这三个字段无处安放：
+	// · AccessToken/RefreshToken/ExpiresAt →是通用字段，语义不符
+	// ·顶层加 uuid之类 →会污染 WorkBuddy的语义（其它域也读 Auth结构）
+	//
+	//所以照 trae/qoder/minimax/monkeycode的既有模式：整段原始 JSON存着，
+	//字段语义由 server侧的 ocExtraFromAuth解析。这样新增字段不用改 auth包。
+	openaicompat json.RawMessage
+
+	// xiaohuanxiong 商汤小浣熊凭据段（3.77，Realm()=="xiaohuanxiong" 的账号使用）：
+	// access_token + refresh_token + expires_at + uid/nickname + session_cookie。
+	//
+	// 同 minimax/monkeycode 模式：整段原始 JSON 存着，由 xiaohuanxiong 包自己
+	// 解析字段细节，auth 不依赖其结构。
+	//
+	// ★本域特殊性：access_token 与 refresh_token 通常是**同一个 JWT**，但续期
+	// 必须用 refresh_token（拿 access 去刷也能成功，却会让上游真的轮换，可能把
+	// 官方客户端正在用的凭据顶掉）。所以两字段即便值相同也要分开存。
+	//
+	// session_cookie 是 /auth/v1/iam/confirm 换来的业务会话，积分类接口认它，
+	// 对话接口认 Bearer —— 两者都要。
+	xiaohuanxiong json.RawMessage
+
+	// lobsterai 有道龙虾（LobsterAI）凭据段（3.77，Realm()=="lobsterai" 的账号使用）：
+	// access_token + refresh_token + expires_at + 五个续期归因字段。
+	//
+	// ★那五个归因字段（refreshToken/firstKeyfrom/latestKeyfrom/uuid/userId）是
+	// 续期的硬要求，缺一个就失败。它们由登录时的官方客户端生成，用户从客户端
+	// 配置文件里抄出来粘贴 —— 所以必须原样存着。
+	lobsterai json.RawMessage
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -103,6 +140,52 @@ func (a *Auth) AccessTokenValue() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.AccessToken
+}
+
+// ExpiresAtValue 加锁读取 ExpiresAt（3.73）。
+//
+// 为什么要这个访问器：openai-compat 域要用它判断「key 是否该续期」，
+// 而 ExpiresAt 是私有字段（RefreshToken 会在锁内改写它，裸读是数据竞争）。
+func (a *Auth) ExpiresAtValue() int64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ExpiresAt
+}
+
+// ApplyCompatCredential 把 openai-compat 续期结果写回账号并落盘（3.73）。
+//
+// 三段式（与 upstream.RefreshToken 同纪律）：
+//  1. 锁内写内存字段
+//  2. 解锁（SaveAtomic 内部会 Lock，持锁调用 = 自死锁）
+//  3. 锁外落盘，失败返回 error 让调用方看见
+//
+// 为什么要落盘而不只是改内存：不落盘的话进程重启后又拿过期 key 去撞，
+// 而用户看到的是「刚续期过怎么又要重导」。这与 3.00 修复的
+// 「内存有新 RT、磁盘是旧的」是同一条教训。
+func (a *Auth) ApplyCompatCredential(apiKey, refreshToken string, expiresAt int64) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	if apiKey != "" {
+		a.AccessToken = apiKey
+	}
+	if refreshToken != "" {
+		a.RefreshToken = refreshToken
+	}
+	if expiresAt > 0 {
+		a.ExpiresAt = expiresAt
+	}
+	filePath := a.FilePath
+	a.mu.Unlock()
+
+	if filePath == "" {
+		return nil // 纯内存账号（测试/未落盘）：没有地方可写
+	}
+	return a.SaveAtomic()
 }
 
 // DomainValue 加锁读取 Domain（同 AccessTokenValue：RefreshToken 在锁内改写它）。
@@ -233,6 +316,23 @@ func (a *Auth) realmLocked() string {
 	if r := strings.TrimSpace(a.realm); r == "minimax" {
 		return "minimax"
 	}
+	// xiaohuanxiong / lobsterai（3.77）：与 minimax 同一语义 —— **凭据段优先**。
+	//
+	// 理由同上（3.41 事故）：realm 字符串可以被 BackfillRealm 按 domain 后缀
+	// 推断写错（小浣熊的 domain 是 xiaohuanxiong.com，推断逻辑会把它当 cn；
+	// LobsterAI 的 domain 是 lobsterai-server.youdao.com，同样无匹配）。
+	// 一旦 realm 被写错且非空，「段非空 + realm 为空」的兜底分支就永远进不去。
+	//
+	// 凭据段是硬的（没有它根本发不出请求），realm 是软的，所以段优先。
+	if len(a.xiaohuanxiong) > 0 {
+		return "xiaohuanxiong"
+	}
+	if len(a.lobsterai) > 0 {
+		return "lobsterai"
+	}
+	if r := strings.TrimSpace(a.realm); r == "xiaohuanxiong" || r == "lobsterai" {
+		return r
+	}
 	//monkeycode分国内/国际两个域（cn站与intl站的模型清单、余额政策不同）：
 	//**realm字符串优先**（导入时按 base写入），凭据段只作兜底、不区分站点。
 	if r := strings.TrimSpace(a.realm); r == "monkeycode" || r == "monkeycode-intl" {
@@ -245,6 +345,18 @@ func (a *Auth) realmLocked() string {
 	// 有 AK/SK 就是 codearts 账号，比按 domain 猜更可靠。
 	if len(a.codearts) > 0 && strings.TrimSpace(a.realm) == "" {
 		return "codearts"
+	}
+	// ★ 3.73：openai-compat 实例域。
+	//
+	// 判据：realm 非空、**不属于内置固定域**、且形状合法（小写标识符）。
+	//
+	// 为什么不用白名单：实例名来自配置（lobsterai / tokenrouter / 任意），
+	// 不可能穷举。而 realm 落到这里的来源只有两个 —— SetRealmForCompat
+	// （admin 导入时设，已校验过配置里注册）或磁盘上已有的值。两者都可信。
+	//
+	// **必须放在逃生门之前**（与 codearts/trae/qoder/minimax 同理）。
+	if r := strings.TrimSpace(a.realm); r != "" && !isBuiltinRealm(r) && looksLikeCompatRealm(r) {
+		return r
 	}
 	if !globalEnabled.Load() {
 		return "cn"
@@ -529,12 +641,100 @@ func (a *Auth) RealmStored() string {
 // 本白名单、BackfillRealm的豁免、realmLocked的分支。漏任一处都会静默降级成 cn。
 func (a *Auth) SetRealmForLogin(realm string) {
 	r := strings.TrimSpace(realm)
-	if r != "cn" && r != "global" && r != "trae" && r != "qoder" && r != "minimax" && r != "monkeycode" && r != "monkeycode-intl" && r != "qoder-intl" {
+	// ★ 3.73：**保持原白名单不变**，不放宽。
+	//
+	// 我最初想放开成「任意小写标识符」以支持 openai-compat 的动态实例名，
+	// 但被既有测试拦下了（TestSetRealmForLoginStillRejectsGarbage 明确要求
+	// `cn2` 这种值必须被拒）。那个测试守的是对的：本方法是**登录**入口，
+	// 它的调用方都是内置域，放开等于给所有登录路径开一个「随便写 realm」的口子。
+	//
+	// openai-compat 走的是另一条路 —— 它没有登录流程，只有「导入 Key」，
+	// 由 admin 端点直接调 SetRealmForCompat（见下方），不经过这里。
+	// ★3.80：白名单收敛到 internal/realm的 loginSettable。
+	//
+	//注意它与 Builtin的**差集**：codearts是内置域但不在登录白名单里
+	// （它走 AK/SK导入、自己设 realm，有独立测试锁定）。这个区分现在由
+	// realm.IsLoginSettable表达，不会再因为「加域时顺手复制一份名单」而漂移。
+	if !rl.IsLoginSettable(r) {
 		return
 	}
-	a.mu.Lock()
+a.mu.Lock()
 	a.realm = r
 	a.mu.Unlock()
+}
+
+// isBuiltinRealm 报告 r 是否内置固定域。
+//
+// 与 SetRealmForLogin 的白名单同源（两处必须同步改）：realmLocked 用它排除
+// 「内置域不该走到 compat 分支」的情况。
+func isBuiltinRealm(r string) bool {
+	// ★3.80：清单已收敛到 internal/realm（唯一真源）。
+	//本函数保留为包内调用点，逻辑委托过去 ——加域不需要再改 auth包。
+	return rl.IsBuiltin(r)
+}
+
+// looksLikeCompatRealm 报告 r 形状是否像 openai-compat 实例名。
+//
+// 判据与 SetRealmForCompat 的形状校验一致（小写字母/数字/连字符，非纯数字）。
+// 两处复制是刻意的：realmLocked 在热路径上（每个请求都调），不该为了复用
+// 去多一层函数调用；而两处逻辑都只有几行，同步成本低。
+func looksLikeCompatRealm(r string) bool {
+	if r == "" || len(r) > 64 {
+		return false
+	}
+	allDigits := true
+	for _, c := range r {
+		switch {
+		case c >= 'a' && c <= 'z':
+			allDigits = false
+		case c >= '0' && c <= '9':
+		case c == '-':
+			allDigits = false
+		default:
+			return false
+		}
+	}
+	return !allDigits
+}
+
+// SetRealmForCompat 设定 openai-compat 实例的 realm（3.73）。
+//
+// 为什么不复用 SetRealmForLogin：那个方法的白名单是**登录入口**的防线
+// （测试锁定「cn2 必须被拒」），而 openai-compat 的实例名是配置里动态的，
+// 两者判据天然不同。混在一起要么放宽登录防线，要么让配置失效 ——
+// 分开是两个都对。
+//
+// 校验责任在调用方（server 侧的 admin 导入端点）：它必须确认 name 已在
+// config 的实例列表里注册。这里只做形状校验（防止明显非法的值落盘）。
+func (a *Auth) SetRealmForCompat(name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" || len(n) > 64 {
+		return false
+	}
+	// 形状校验：小写字母/数字/连字符，且不能是纯数字。
+	for _, c := range n {
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '-':
+		default:
+			return false
+		}
+	}
+	allDigits := true
+	for _, c := range n {
+		if c < '0' || c > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return false
+	}
+	a.mu.Lock()
+	a.realm = n
+	a.mu.Unlock()
+	return true
 }
 
 // IsGlobal 报告账号是否 global 域（含逃生门：GlobalEnabled=false 时恒 false）。
@@ -660,6 +860,71 @@ func (a *Auth) MonkeycodeRaw() json.RawMessage {
 	return a.monkeycode
 }
 
+// OpenAICompatRaw读取 openai-compat续期附加字段段（3.75）。
+func (a *Auth) OpenAICompatRaw() json.RawMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.openaicompat
+}
+
+// SetOpenAICompatRaw写入 openai-compat续期附加字段段（3.75）。
+//
+// extra为 nil/空 map时清空该段（避免残留旧值被当成「仍然有效」）。
+func (a *Auth) SetOpenAICompatRaw(extra map[string]string) {
+	var raw json.RawMessage
+	if len(extra) >0 {
+		if b, err := json.Marshal(map[string]any{"extra": extra}); err == nil {
+			raw = json.RawMessage(b)
+		}
+		//序列化失败（map里有不可序列化的值）——但这里值都是 string，
+		//实际不会失败；真失败了就落空段，由 SetOpenAICompatRaw的调用方
+		//从「续期仍缺字段」这个可观测现象发现，不会静默假成功。
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(raw) ==0 {
+		a.openaicompat = nil
+		return
+	}
+	a.openaicompat = raw
+}
+
+// XiaohuanxiongRaw 读取小浣熊凭据段（3.77）。
+func (a *Auth) XiaohuanxiongRaw() json.RawMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.xiaohuanxiong
+}
+
+// SetXiaohuanxiongRaw 写入小浣熊凭据段（3.77）。传空切片 = 清除该段。
+func (a *Auth) SetXiaohuanxiongRaw(raw []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(raw) == 0 {
+		a.xiaohuanxiong = nil
+		return
+	}
+	a.xiaohuanxiong = json.RawMessage(append([]byte(nil), raw...))
+}
+
+// LobsteraiRaw 读取 LobsterAI 凭据段（3.77）。
+func (a *Auth) LobsteraiRaw() json.RawMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lobsterai
+}
+
+// SetLobsteraiRaw 写入 LobsterAI 凭据段（3.77）。传空切片 = 清除该段。
+func (a *Auth) SetLobsteraiRaw(raw []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(raw) == 0 {
+		a.lobsterai = nil
+		return
+	}
+	a.lobsterai = json.RawMessage(append([]byte(nil), raw...))
+}
+
 // SetMonkeycodeRaw写入 monkeycode凭据段（落盘进 auth文件顶层 "monkeycode"键）。
 // 传空切片 =清除该段。与 SetRealmForLogin("monkeycode")成对使用。
 func (a *Auth) SetMonkeycodeRaw(raw []byte) {
@@ -769,6 +1034,12 @@ func Parse(raw []byte) (*Auth, error) {
 			Minimax json.RawMessage `json:"minimax"`
 			// Monkeycode MonkeyCode凭据段（Realm()=="monkeycode"的账号）。
 			Monkeycode json.RawMessage `json:"monkeycode"`
+			// OpenAICompat openai-compat续期附加字段段（3.75）。
+			OpenAICompat json.RawMessage `json:"openaicompat"`
+			// Xiaohuanxiong 小浣熊凭据段（3.77）。
+			Xiaohuanxiong json.RawMessage `json:"xiaohuanxiong"`
+			// Lobsterai LobsterAI 凭据段（3.77）。
+			Lobsterai json.RawMessage `json:"lobsterai"`
 		}
 		if err := json.Unmarshal(raw, &n); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -786,8 +1057,11 @@ func Parse(raw []byte) (*Auth, error) {
 			codearts:     n.Codearts,
 			trae:         n.Trae,
 			qoder:        n.Qoder,
-			minimax:      n.Minimax,
-			monkeycode:   n.Monkeycode,
+			minimax: n.Minimax,
+			monkeycode: n.Monkeycode,
+			openaicompat: n.OpenAICompat,
+			xiaohuanxiong: n.Xiaohuanxiong,
+			lobsterai:     n.Lobsterai,
 		}
 	} else {
 		var f struct {
@@ -810,6 +1084,12 @@ func Parse(raw []byte) (*Auth, error) {
 			Minimax json.RawMessage `json:"minimax"`
 			// Monkeycode MonkeyCode凭据段（扁平形手写导入）。
 			Monkeycode json.RawMessage `json:"monkeycode"`
+			// OpenAICompat openai-compat续期附加字段段（扁平形手写导入，3.75）。
+			OpenAICompat json.RawMessage `json:"openaicompat"`
+			// Xiaohuanxiong 小浣熊凭据段（扁平形手写导入，3.77）。
+			Xiaohuanxiong json.RawMessage `json:"xiaohuanxiong"`
+			// Lobsterai LobsterAI 凭据段（扁平形手写导入，3.77）。
+			Lobsterai json.RawMessage `json:"lobsterai"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -827,8 +1107,11 @@ func Parse(raw []byte) (*Auth, error) {
 			codearts:     f.Codearts,
 			trae:         f.Trae,
 			qoder:        f.Qoder,
-			minimax:      f.Minimax,
-			monkeycode:   f.Monkeycode,
+minimax: f.Minimax,
+			monkeycode: f.Monkeycode,
+			openaicompat:  f.OpenAICompat,
+			xiaohuanxiong: f.Xiaohuanxiong,
+			lobsterai:     f.Lobsterai,
 		}
 	}
 	if strings.TrimSpace(a.AccessToken) == "" && !a.hasNonTokenCredential() {
@@ -928,7 +1211,44 @@ func (a *Auth) hasUsableMonkeycode() bool {
 // 现有两类：codearts（AK/SK 段）与 qoder（段内 access_token）。两者都必须豁免
 // 顶层 accessToken 的非空校验，否则登录产物会被自己的校验拒收。
 func (a *Auth) hasNonTokenCredential() bool {
-	return a.hasUsableCodearts() || a.hasUsableQoder() || a.hasUsableMinimax() || a.hasUsableMonkeycode()
+	return a.hasUsableCodearts() || a.hasUsableQoder() || a.hasUsableMinimax() ||
+		a.hasUsableMonkeycode() || a.hasUsableXiaohuanxiong() || a.hasUsableLobsterai()
+}
+
+// hasUsableXiaohuanxiong 小浣熊段是否有可用凭据（3.77）。
+//
+// 判据：access_token 非空。refresh_token 不是必需的 —— 用户可能只贴了一个
+// 长期有效的 token（虽然实测它会过期），此时仍应允许入池，到期再如实报错。
+//
+// ★必须与 SaveAtomic 的空 accessToken 拦截面配合：没有这条，一个只有凭据段
+// 没有顶层 token 的账号会被 SaveAtomic 拒写（同 codearts/qoder 的历史形态）。
+func (a *Auth) hasUsableXiaohuanxiong() bool {
+	if len(a.xiaohuanxiong) == 0 {
+		return false
+	}
+	var c struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(a.xiaohuanxiong, &c); err != nil {
+		return false
+	}
+	return strings.TrimSpace(c.AccessToken) != ""
+}
+
+// hasUsableLobsterai LobsterAI 段是否有可用凭据（3.77）。
+//
+// 判据：access_token 非空。
+func (a *Auth) hasUsableLobsterai() bool {
+	if len(a.lobsterai) == 0 {
+		return false
+	}
+	var c struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(a.lobsterai, &c); err != nil {
+		return false
+	}
+	return strings.TrimSpace(c.AccessToken) != ""
 }
 
 // SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
@@ -995,8 +1315,25 @@ func (a *Auth) SaveAtomic() error {
 	//
 	//★这是本域可用性的硬前提：Cookie全在段里，不写段 =重启后只剩空的 auth/account，
 	//Parse判 missing accessToken拒收（同 codearts/qoder的死锁形态）。
-	if len(a.monkeycode) > 0 {
+if len(a.monkeycode) >0 {
 		doc["monkeycode"] = a.monkeycode
+	}
+	// openaicompat续期附加字段段非空才写回（3.75）：同上面的空键防护。
+	//
+	//不写回 =重启后 extra字段丢失 → refresh缺字段 →续期失败 →只能重登。
+	//与 codearts/qoder/minimax/monkeycode的「段必须成对落盘」同一条不变量。
+	if len(a.openaicompat) > 0 {
+		doc["openaicompat"] = a.openaicompat
+	}
+	// xiaohuanxiong / lobsterai 凭据段非空才写回（3.77）：同上面的空键防护。
+	//
+	// 不写回 = 重启后凭据段丢失 → 对话/续期必然失败，表现为「登录成功但一用
+	// 就说未登录」——与 trae 段当年的落盘缺口是同一形态（2.31 事故）。
+	if len(a.xiaohuanxiong) > 0 {
+		doc["xiaohuanxiong"] = a.xiaohuanxiong
+	}
+	if len(a.lobsterai) > 0 {
+		doc["lobsterai"] = a.lobsterai
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

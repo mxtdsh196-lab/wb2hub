@@ -412,3 +412,41 @@ func nextDay4AM(now time.Time) time.Time {
 // ReenableIfCredits 签到后解冻：仅当 remain > 0 且账号非禁用时，清冷却（余额恢复）。
 // 注意：不碰熔断器——熔断到期（breakerUntil 过期）或下次 chat 成功（NoteSuccess）才恢复。
 // reviveCoolingLocked 已迁至 transition.go（状态机迁移唯一权威实现）。
+
+// ClearModelCooldownsMatching 按谓词清理 modelCooldowns，返回清除条数（3.81）。
+//
+// ── 与 BlockModelClear 的分工 ────────────────────────────────────
+//
+// BlockModelClear 是「某次请求成功了，清掉这个模型对这个账号的负缓存」，
+// 判据固定是 reason 前缀 11102，只服务单个 (uid, model)。
+//
+// 本函数是**运维清理**：按任意谓词批量扫全池，用于清历史脏数据。
+// 它不看 reason，因为脏条目的 reason 五花八门（11102 的、119 的、纯文案的）。
+//
+// 调用方必须给出足够窄的谓词 —— 全量清会丢掉真实的额度耗尽记录。
+func (p *Pool) ClearModelCooldownsMatching(match func(model, reason string) bool) int {
+if match == nil {
+return 0
+}
+p.mu.Lock()
+defer p.mu.Unlock()
+n := 0
+for _, e := range p.byUID {
+if len(e.modelCooldowns) == 0 {
+continue
+}
+for model, mc := range e.modelCooldowns {
+if match(model, mc.Reason) {
+delete(e.modelCooldowns, model)
+n++
+}
+}
+if len(e.modelCooldowns) == 0 {
+e.modelCooldowns = nil
+}
+}
+if n > 0 {
+p.markDirty()
+}
+return n
+}

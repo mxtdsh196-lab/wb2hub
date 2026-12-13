@@ -605,5 +605,18 @@ func safeUIDForFilename(uid string) bool {
 func registerCredIORoutes(h *Handler) {
 	h.mux.HandleFunc("GET /admin/accounts/export", h.withAuth(h.adminAccountsExportAll))
 	h.mux.HandleFunc("GET /admin/accounts/{uid}/export", h.withAuth(h.adminAccountExport))
+	// openai-compat 实例的账号导入（3.73）：输入形态与导出回灌完全不同，
+	// 单独一个端点更清楚（见 openaicompat_import.go 头注）。
+	h.mux.HandleFunc("POST /admin/accounts/import-compat", h.withAuth(h.adminOpenAICompatImport))
+	// 小浣熊 / LobsterAI 账号导入（3.77）。
+	//
+	// 为什么不复用 import-compat：那两个是「通用通道」的实例（配置里定义端点），
+	// 而这两个是**内置域**（端点写死在各自包里）。输入形态也不同：
+	//   compat → {instance, api_key}
+	//   小浣熊 → {token}（网页 Cookie 里的 xhx_token 直接能用）
+	//   Lobster → {token, refresh_token, first_keyfrom, uuid, user_id}
+	// 硬塞会让失败原因无法判断（用户分不清是格式错还是字段缺）。
+	h.mux.HandleFunc("POST /admin/xiaohuanxiong/import", h.withAuth(h.adminXiaohuanxiongImport))
+	h.mux.HandleFunc("POST /admin/lobsterai/import", h.withAuth(h.adminLobsteraiImport))
 	h.mux.HandleFunc("POST /admin/accounts/import", h.withAuth(h.adminAccountImport))
 }

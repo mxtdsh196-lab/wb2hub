@@ -32,6 +32,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"os"
 	"strings"
 )
 
@@ -93,6 +95,24 @@ type StreamResult struct {
 	Text      string
 	// Chunks实际收到的文本块数（0说明上游只发了错误帧）。
 	Chunks int
+	// Used / Size 上游上报的上下文占用量（size = 上下文窗口上限）。
+	//
+	// 3.69 补：这两个数一直存在于上游 SSE 的 usage_update 帧里，但 consumeSSE
+	// 只认 agent_message_chunk，把它们原样丢掉了 —— 于是 minimax 域从来没有
+	// usage 数据，网关输出的 SSE 里连一个 usage 字段都没有（实测确认）。
+	// monkeycode 侧早就解析了（见其 chat.go 的 usage_update 分支），这里补平。
+	//
+	// ★ 只填 total_tokens，不编 prompt/completion 拆分：上游给的就是
+	// used/size 两个数，拆不出来。编一个出来会让客户端以为看到了精确计费。
+	Used int
+	Size int
+	// SawToolFrame 本回合是否收到过「疑似工具调用」的帧（3.71 诊断）。
+	//
+	// 用来回答一个关键问题：上游 agent 内部执行工具时，**协议帧有没有
+	// 传给我们**。如果 SawToolFrame 为 true 但解析不出内容，说明键名猜错了，
+	// 但至少证明这条路存在；如果恒为 false，说明上游根本不外发工具事件，
+	// 提示词/角色切换都救不了，只能换协议（官方 API Key）。
+	SawToolFrame bool
 }
 
 // SendMessage发一条消息并消费 SSE。
@@ -152,6 +172,40 @@ type sseEvent struct {
 		Role         string `json:"role"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"agent_message"`
+	// UsageUpdate 上下文占用量（3.69）。上游把 used/size 放在这里，
+	// 之前整帧被丢弃。字段名与 monkeycode 侧保持一致（同构便于对比）。
+	UsageUpdate *struct {
+		Used int `json:"used"`
+		Size int `json:"size"`
+	} `json:"usage_update"`
+	// ★ 3.71：下面这些字段是**为了诊断而声明**的 —— 我们不确定上游到底
+	// 用什么键名传工具调用，所以把 ACP 协议里所有可能承载 tool_call 的
+	// 形态都声明出来，命中任意一个就说明找到了。
+	//
+	// 背景：模型自己说 `glob({path,pattern})` 返回 `glob path does not exist`，
+	// 证明上游 agent 内部确实在做结构化工具调用。那套协议极可能就在
+	// 我们一直丢弃的那些帧里（consumeSSE 原来只认 3 种）。
+	//
+	// 声明成 map[string]any 而不是具体结构：诊断阶段要的是「原始形状」，
+	// 一旦确认了真实键名，再收敛成强类型。
+	ToolCall       map[string]any `json:"tool_call"`
+	ToolCallUpdate map[string]any `json:"tool_call_update"`
+	ToolCalls      []any          `json:"tool_calls"`
+	// SessionUpdate ACP 的事件族容器（monkeycode 那边就是
+	// {"kind":"acp_event","data":base64(JSON)} 里包 sessionUpdate）。
+	SessionUpdate map[string]any `json:"session_update"`
+	// Update ACP 规范里事件体的通用键名。
+	Update map[string]any `json:"update"`
+}
+
+// minimaxSSEDump 报告是否要把每帧原始 payload 打进日志。
+//
+// 用环境变量而不是配置项：这是一次性排查开关，不该进 config.json
+// （会被面板导出、被用户误开）。查到结论后就该删掉整段诊断代码。
+//
+// 默认关闭的原因：它会把**用户对话全文**写进日志，常开会造成隐私与体积问题。
+func minimaxSSEDump() bool {
+	return strings.TrimSpace(os.Getenv("WB2HUB_MINIMAX_SSE_DUMP")) == "1"
 }
 
 // consumeSSE逐行解析 SSE。
@@ -177,6 +231,19 @@ func consumeSSE(r io.Reader, res *StreamResult, onChunk func(string)) error {
 			//单帧解析失败不致命：继续读后续帧。
 			continue
 		}
+		// ★ 3.71 诊断：把**每一帧的原始 payload** 打到日志（受环境变量控制）。
+		//
+		// 为什么需要：consumeSSE 目前只认 agent_message_chunk / agent_message /
+		// usage_update 三种，其余全部静默丢弃。而实测发现上游 agent **确实**
+		// 在内部调用结构化工具（模型自己说 `glob({path,pattern})` 返回
+		// `glob path does not exist: /tmp`）—— 那套 tool_call 协议极可能就
+		// 藏在我们丢掉的那些帧里。
+		//
+		// 打开方式：设置环境变量 WB2HUB_MINIMAX_SSE_DUMP=1。
+		// 默认关闭：这会把用户对话内容写进日志，不能常开。
+		if minimaxSSEDump() {
+			log.Printf("[minimax][sse] %s", truncate(payload, 2000))
+		}
 		if ev.AgentMessageChunk != nil {
 			if txt := ev.AgentMessageChunk.MsgContent; txt != "" {
 				res.Text += txt
@@ -189,6 +256,22 @@ func consumeSSE(r io.Reader, res *StreamResult, onChunk func(string)) error {
 		}
 		if ev.AgentMessage != nil && ev.AgentMessage.Role == "assistant" && ev.AgentMessage.FinishReason == "error" {
 			return classifyStreamError(ev.AgentMessage.MsgContent)
+		}
+		// 3.69：上下文用量。只记录不打断 —— 这一帧可能出现在任意位置，
+		// 丢了它只是少一个统计数，不该让整个回合失败。
+		if ev.UsageUpdate != nil {
+			res.Used = ev.UsageUpdate.Used
+			res.Size = ev.UsageUpdate.Size
+		}
+		// ★ 3.71 诊断：任何看起来像工具调用的帧，**立刻打日志**（不受环境变量
+		// 控制 —— 这是关键证据，命中一次就够，不该因为忘开开关而漏掉）。
+		//
+		// 判定用「键存在」而不是「值非空」：上游可能发 `"tool_call":null`
+		// 表示本回合没有调用，那也是有信息量的（说明键名猜对了）。
+		if ev.ToolCall != nil || ev.ToolCallUpdate != nil || ev.ToolCalls != nil ||
+			ev.SessionUpdate != nil || ev.Update != nil {
+			log.Printf("[minimax][tool-frame] %s", truncate(payload, 3000))
+			res.SawToolFrame = true
 		}
 	}
 	if err := sc.Err(); err != nil {

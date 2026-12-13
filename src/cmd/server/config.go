@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
 	"time"
+
 	"workbuddy2api/internal/config"
+	"workbuddy2api/internal/openaicompat"
 	"workbuddy2api/internal/prompt"
 )
 
@@ -167,6 +170,34 @@ type Config struct {
 		Enabled bool `json:"enabled"`
 	} `json:"monkeycode"`
 
+	// OpenAICompat 通用 OpenAI 兼容上游（3.73）。
+	//
+	// ── 这是什么 ──────────────────────────────────────────────────────
+	//
+	// 一个**可配置**的渠道：填 base_url + 导入 API Key，就能把任意
+	// OpenAI 兼容平台（LobsterAI / Loomy / TokenRouter / OpenRouter /
+	// 各类 one-api 站）接进模型广场与账号池。
+	//
+	// ── 为什么值得单开一个段而不是又写一家 ────────────────────────────
+	//
+	// 项目已有 9 个 realm 都是一家一写（2500-4900 行），而这些都是标准
+	// OpenAI 协议 —— 再写第四家就是纯重复。更关键的是：**minimax 域拿不到
+	// tool_calls**（agent 黑盒，工具在它自己容器里跑），而 OpenAI 兼容上游
+	// 天然支持 tools，这条通道正好补上那个缺口。
+	//
+	// ── 不预置任何平台配置 ────────────────────────────────────────────
+	//
+	// 刻意留空：各平台的风控策略随时变（LobsterAI 明确写着「勿通过第三方
+	// 反向代理」并会回 40302 TEMP_RESTRICTED），预置配置等于把用户往坑里带。
+	// 要接哪家，自己填 URL + Key。
+	OpenAICompat struct {
+		// Enabled 总开关。缺省 false：没配实例时本来也没作用，但显式关掉
+		// 能让「我明明配了为什么不生效」这类问题一眼可查。
+		Enabled bool `json:"enabled"`
+		// Instances 实例列表。每个实例 = 一个 realm + 一个模型前缀。
+		Instances []openaicompat.Instance `json:"instances"`
+	} `json:"openai_compat"`
+
 	Upstream struct {
 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -319,6 +350,10 @@ type ImagesConfig struct {
 	Upstream string `json:"upstream"`
 	// APIKey 上游的 **业务** 密钥（其 config [app] api_key），不是管理密钥 app_key。
 	APIKey string `json:"api_key"`
+	// AppKey 上游的 **管理** 密钥（其 config [app] app_key），给 /v1/admin/* 用。
+	// 缺省 chatgpt2api。与 APIKey 不是同一个东西：上游 /v1/images/* 校验 api_key，
+	// /v1/admin/* 校验 app_key。合并成一个字段会让 token 池管理恒 401。
+	AppKey string `json:"app_key"`
 }
 
 // Default 默认配置。
@@ -366,6 +401,9 @@ if c.Images.Upstream == "" {
 	}
 	if c.Images.APIKey == "" {
 		c.Images.APIKey = "wb2hub-images"
+	}
+	if c.Images.AppKey == "" {
+		c.Images.AppKey = "chatgpt2api"
 	}
 	// Rotate缺省：不启用（Enabled=false）。启用后 Name缺省 "rotate"、Strategy缺省
 	// "round_robin" 在 normalize 里补（此处只保证零值可读）。
@@ -423,22 +461,105 @@ if c.Images.Upstream == "" {
 
 // Load 从文件读，再用 WB2A_* env 覆盖。
 func Load(path string) (*Config, error) {
-	c := Default()
-	if path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read config: %w", err)
-		}
-		if err := json.Unmarshal(raw, c); err != nil {
-			return nil, fmt.Errorf("parse config: %w", err)
-		}
-	}
-	applyEnv(c)
-	if err := c.normalize(); err != nil {
-		return nil, err
-	}
-	return c, nil
+ c := Default()
+ if path != "" {
+ raw, err := os.ReadFile(path)
+ if err != nil {
+ return nil, fmt.Errorf("read config: %w", err)
+ }
+ if err := json.Unmarshal(raw, c); err != nil {
+ return nil, fmt.Errorf("parse config: %w", err)
+ }
+ }
+ // ★3.76：openai-compat预置实例。
+ //
+ //判据用 `Instances == nil`（而不是 len==0）——这两者能区分「用户没写
+ //这个键」和「用户显式写了空数组」：
+ // · JSON里没有该键 → nil →装预置实例
+ // · `"instances": []` →非 nil空切片 → **尊重用户意图，不装**
+ //
+ //这样用户想彻底关掉时写一个空数组就行，不会被预置配置"粘"回来。
+ // （同一原因这里不判 Enabled：预置时一并置 true，否则装了也不生效。）
+ if c.OpenAICompat.Instances == nil {
+ //直接给字段赋值，不构造匿名结构体 ——Config.OpenAICompat是内联匿名
+ // struct类型，另写一个"相同形状"的匿名 struct在 Go里是**不同类型**，
+ //不能赋值（编译报错）。这里逐个字段写反而最稳。
+ c.OpenAICompat.Enabled = true
+ c.OpenAICompat.Instances = []openaicompat.Instance{defaultLobsterAI()}
+ }
+ applyEnv(c)
+ if err := c.normalize(); err != nil {
+ return nil, err
+ }
+ return c, nil
 }
+
+// defaultOpenAICompat预置的 openai-compat实例（3.76）。
+//
+ // ──为什么预置 ──────────────────────────────────────────────
+ //
+ //用户明确要「把可以自动续期的域加上去」。空白配置意味着他得先手工
+ //查一堆端点才知道怎么填 ——预置一份能跑的配置，他只要导入 API Key。
+ //
+ // ──预置了什么 ──────────────────────────────────────────────
+ //
+ //	LobsterAI（有道龙虾）：250积分 +每日100（30天有效），有 refresh端点。
+ //
+ //端点与协议细节来源：GitHub ThedoRap/free-riding-agent的
+ // accounts/providers/lobsterai.js（该实现已跑通并记录了官方客户端观测值）。
+ //
+ // ──必须知道的限制（预置≠可用） ──────────────────────────────
+ //
+ //1. **没有 API Key就完全不能用**。预置的只是"怎么连"，不是"有额度"。
+ //2. LobsterAI上游明确反第三方转接（固定 UA会回40302
+ // TEMP_RESTRICTED「勿通过第三方反向代理或插件转接」）。所以这里
+ //配了 ua_template + client_version_url伪装官方客户端形态，
+ //但**风控随时可能升级**，失败时面板会如实报错。
+ //3. refresh必须回传 uuid/firstKeyfrom/latestKeyfrom（登录时客户端
+ //生成），所以 RefreshExtra已配好 ——导入时这三个字段必须一起给，
+ //缺了导入端点会明确拒绝（不会给你一个"到期就废"的账号）。
+ //
+ // ──为什么只预置 LobsterAI ──────────────────────────────────
+ //
+ //小浣熊（商汤）也有 refresh，但公开实现里只有 chat端点
+ // （xiaohuanxiong.com/api/web/llm/v2/chat/completions）**没有** models
+ //与 refresh端点。编一个 URL进去等于给用户一个看起来配好、实际必失败
+ //的域 ——那比不预置更糟。等拿到真实 key实测出端点再补。
+ // defaultLobsterAI有道龙虾的预置配置。
+ //
+ //每个字段的来源都在注释里标明，便于上游变更时定位要改哪一行。
+ func defaultLobsterAI() openaicompat.Instance {
+ const base = "https://lobsterai-server.youdao.com"
+ return openaicompat.Instance{
+ Name: "lobsterai",
+ BaseURL: base + "/api/proxy/v1/chat/completions",
+ //模型列表：GET /api/models/available（Bearer）。
+ ModelsURL: base + "/api/models/available",
+ //续期：POST /api/auth/refresh（无 Bearer，只带 refresh_token +下面三个字段）。
+ RefreshURL: base + "/api/auth/refresh",
+ // ★这三个字段是续期的硬要求：登录时客户端生成、续期原样回传。
+ //缺任何一个 →续期失败 →用户只能重登。参考实现把它标注为
+ // 「最容易漏掉的地方」。
+ RefreshExtra: []string{"uuid", "firstKeyfrom", "latestKeyfrom"},
+ // ★不带这两个能力头会分别出问题：
+ // ·缺 kimi-k3-agentic-v1 →模型列表只回25个（少 kimi-k3）
+ // ·缺 thinking-level-control-v1 → reasoning_effort:"off"直接500
+ ExtraHeaders: map[string]string{
+ "X-LobsterAI-Client-Capabilities": "kimi-k3-agentic-v1,thinking-level-control-v1",
+ },
+ // ★ UA必须带**动态版本号**：固定 UA（如 LobsterAI/0.1.0）会触发
+ //40302 TEMP_RESTRICTED。官方客户端与 opencode-lobster-auth实测都用
+ // LobsterAI/<实时版本号>，版本号从下面这个第三方接口拉。
+ UATemplate: "LobsterAI/{version}",
+ ClientVersionURL: "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/prod/update",
+ //拉不到版本号时的兜底值（2026-11-22实测的最后一个已知值）。
+ FallbackClientVersion: "2026.11.20",
+ // chat端点只支持 SSE：上游对 stream:false的行为未验证，
+ //参考实现也只走流式。强制 stream:true避免拿到半截响应。
+ ForceStream: true,
+ TimeoutSec:30,
+ }
+ }
 
 func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_LISTEN"); v != "" {

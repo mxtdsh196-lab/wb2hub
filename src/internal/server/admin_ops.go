@@ -22,6 +22,7 @@ import (
 	"workbuddy2api/internal/logfmt"
 	"workbuddy2api/internal/scheduler"
 	"workbuddy2api/internal/trae"
+	"workbuddy2api/internal/upstream"
 )
 
 // jobKind 支持的任务类型（POST /admin/jobs/{kind}）。
@@ -128,24 +129,12 @@ func (h *Handler) adminAccountCheckin(w http.ResponseWriter, r *http.Request) {
 	// DailyCheckin（打 codebuddy.cn / workbuddy.ai）。对 trae / codearts 账号它必然
 	// 401（截图实测：报 `<h1>401 Authorization Required</h1>` 的整页 HTML），
 	// 且把好好的账号喂进连败计数。故非 WorkBuddy 域一律走各自的上游。
-	switch realm := a.Realm(); {
-	case realm == "trae":
-		h.traeAccountCheckin(r.Context(), w, a)
-		return
-	case realm == "qoder" || realm == "qoder-intl":
-		h.qoderAccountCheckin(r.Context(), w, a)
-		return
-	case realm == "minimax":
-		h.minimaxAccountCheckin(r.Context(), w, a)
-		return
-	case realm == "monkeycode" || realm == "monkeycode-intl":
-		h.monkeycodeAccountCheckin(r.Context(), w, a)
-		return
-	case !a.IsWorkBuddyRealm():
-		// codearts 的单号签到在面板上有独立入口（AK/SK 链）；本端点不代劳，
-		// 明确告知而非误打上游（那只会返回一堆 HTML，用户看不懂）。
-		writeOpenAIError(w, http.StatusBadRequest, "realm_not_supported",
-			"该账号属于 "+realm+" 域，单号签到请用对应的域入口（如 codearts 的批量签到）")
+	// ★3.81：域分派抽成 checkinDispatchFor，供本函数与守卫测试共用。
+	//
+	// 抽出来的原因：「这个域有没有单号签到实现」以前只能靠读这段 switch 判断，
+	// 加域漏改时没人发现（第 7 次事故就是这样：小浣熊的签到按钮点了没用）。
+	// 现在它是个可被测试遍历的纯函数。
+	if h.checkinDispatchFor(r.Context(), w, a) {
 		return
 	}
 	resp := map[string]any{"ok": true, "uid": uid}
@@ -228,6 +217,20 @@ func (h *Handler) adminAccountBalance(w http.ResponseWriter, r *http.Request) {
 		h.monkeycodeAccountBalance(r.Context(), w, a)
 		return
 	}
+	// ★3.81：两个新域。此前没有这两个分支，点「余额」会得到
+	// 「该账号属于 xiaohuanxiong 域，余额刷新请用对应的域入口」
+	// —— 而那个入口不存在，等于按钮是死的。
+	//
+	// 这是「域清单副本」问题的**第 8 次**出现（签到分派是第 7 次）。
+	// 两处都已抽成独立可测函数并纳入守卫测试。
+	if a.Realm() == "xiaohuanxiong" {
+		h.xhxAccountBalance(r.Context(), w, a)
+		return
+	}
+	if a.Realm() == "lobsterai" {
+		h.lobAccountBalance(r.Context(), w, a)
+		return
+	}
 	if !a.IsWorkBuddyRealm() {
 		writeOpenAIError(w, http.StatusBadRequest, "realm_not_supported",
 			"该账号属于 "+a.Realm()+" 域，余额刷新请用对应的域入口")
@@ -304,9 +307,18 @@ func (h *Handler) adminAccountKeepalive(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := h.cfg.Upstream.RefreshToken(a); err != nil {
-		// 与 scheduler.RunKeepaliveNow 同口径：刷新失败走连续计数，
-		// 一次失败不立刻杀号（网络抖动/上游闪断会误杀健康账号）。
-		h.cfg.Pool.NoteSessionDead(uid)
+		// ★ 3.66：与 scheduler 同一分级口径 —— 只有「上游明确吊销」才累计判死计数；
+		// 网络抖动 / 上游闪断 / HTML 401 只报错给调用方，不动账号状态。
+		//
+		// 此前这里无条件 NoteSessionDead：面板点一次保活遇到网络抖动就加一次
+		// 判死计数，三次之后健康账号被摘出池子 —— 与 scheduler 的老 bug 同源。
+		if upstream.IsRefreshRevoked(err) {
+			reason := upstream.RefreshFailReason(err)
+			h.cfg.Pool.NoteSessionDeadReason(uid, reason)
+			log.Printf("WARN: panel keepalive uid=%s: refresh token 已被上游吊销: %s", uid, reason)
+		} else {
+			log.Printf("WARN: panel keepalive uid=%s: refresh 暂时失败（不累计判死计数）: %v", uid, err)
+		}
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "refresh token: "+err.Error())
 		return
 	}
@@ -758,7 +770,11 @@ func registerOpsRoutes(h *Handler) {
 	// 凭证导出/导入（换机/重装场景的账号搬运，见 admin_cred_io.go）。
 	registerCredIORoutes(h)
 	h.mux.HandleFunc("POST /admin/accounts/{uid}/checkin", h.withAuth(h.adminAccountCheckin))
+	// 3.81：清理历史脏模型负缓存（带域前缀的怪名）。
+	h.mux.HandleFunc("POST /admin/maintenance/clear-stale-model-blocks", h.withAuth(h.adminClearStaleModelBlocks))
 	h.mux.HandleFunc("POST /admin/accounts/{uid}/balance", h.withAuth(h.adminAccountBalance))
+	// ★ 3.67 临时诊断：minimax 上游能力探测（验证完删除）
+	h.mux.HandleFunc("GET /admin/debug/minimax/{uid}/{what}", h.withAuth(h.adminDebugMinimaxProbe))
 	h.mux.HandleFunc("POST /admin/accounts/{uid}/keepalive", h.withAuth(h.adminAccountKeepalive))
 	h.mux.HandleFunc("POST /admin/accounts/{uid}/remove", h.withAuth(h.adminAccountRemove))
 	// trial 补领（国际版 14017 自愈的手工入口，见 trial_heal.go）：
@@ -772,4 +788,67 @@ func registerOpsRoutes(h *Handler) {
 	h.mux.HandleFunc("POST /admin/jobs/{kind}", h.withAuth(h.adminJobStart))
 	h.mux.HandleFunc("GET /admin/jobs/{id}", h.withAuth(h.adminJobGet))
 	h.mux.HandleFunc("GET /admin/jobs", h.withAuth(h.adminJobList))
+}
+// checkinDispatchFor 单号签到的域分派（3.81）。
+//
+// 返回 true 表示「已处理并写出响应」，调用方直接 return；
+// 返回 false 表示「这个域没有单号签到实现」，调用方继续走 WorkBuddy 主链
+// （只有 cn/global 会走到那里）。
+//
+// ★为什么必须返回 false 而不是直接报错：cn/global 是默认路径，它们不属于
+// 「特殊域」，硬塞一个 case 只会让主链逻辑变绕。
+//
+// ★这是「域清单副本」的第 7 处收敛点。配套测试在 realm_guard_test.go 的
+// TestCheckinDispatchCoversAllRealms：遍历 realm.All()，断言每个非 WorkBuddy
+// 域都能被这里分派。
+func (h *Handler) checkinDispatchFor(ctx context.Context, w http.ResponseWriter, a *auth.Auth) bool {
+	switch realm := a.Realm(); {
+	case realm == "trae":
+		h.traeAccountCheckin(ctx, w, a)
+		return true
+	case realm == "qoder" || realm == "qoder-intl":
+		h.qoderAccountCheckin(ctx, w, a)
+		return true
+	case realm == "minimax":
+		h.minimaxAccountCheckin(ctx, w, a)
+		return true
+	case realm == "monkeycode" || realm == "monkeycode-intl":
+		h.monkeycodeAccountCheckin(ctx, w, a)
+		return true
+	case realm == "xiaohuanxiong":
+		h.xhxAccountCheckin(ctx, w, a)
+		return true
+	case realm == "lobsterai":
+		h.lobAccountCheckin(ctx, w, a)
+		return true
+	// ★codearts 必须**显式拒绝**，不能靠"没有 case 就落到主链"。
+	//
+	// 这个分支是重构时差点丢掉的：原实现在 adminAccountCheckin 里有一个
+	// `case !a.IsWorkBuddyRealm()` 兜底，返回 400「请用对应的域入口」。
+	// 抽成 checkinDispatchFor 后如果只列"有实现的域"，codearts 就会掉进
+	// 主链 → 拿 AK/SK 账号去打 WorkBuddy 的 daily-checkin → 必然 401 →
+	// 还会喂连败计数。
+	//
+	// TestCheckinCodeartsRejectedWithoutUpstream 就是抓这个的（实测抓到了）。
+	case realm == "codearts":
+		writeOpenAIError(w, http.StatusBadRequest, "realm_not_supported",
+			"codearts 的单号签到走 AK/SK 独立入口，本端点不代劳（打 WorkBuddy 上游只会得到 401 HTML）")
+		return true
+	}
+	return false
+}
+
+// CheckinDispatchRealmKnown 报告该域是否被单号签到分派认知。
+//
+// 只导出给测试用（生产代码走 checkinDispatchFor 的行为）。
+func CheckinDispatchRealmKnown(r string) bool {
+	switch r {
+	case "trae", "qoder", "qoder-intl", "minimax",
+		"monkeycode", "monkeycode-intl", "xiaohuanxiong", "lobsterai",
+		// codearts 的"被认知"形式是**显式拒绝**（返 400），不是走主链。
+		// 它必须在这个名单里，否则守卫测试会误报。
+		"codearts":
+		return true
+	}
+	return false
 }

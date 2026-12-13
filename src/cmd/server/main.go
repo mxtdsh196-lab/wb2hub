@@ -45,7 +45,7 @@ func modelJSONPath(stateFile string) string {
 // 曾经长期停在 "2.0.0"（2.0 → 2.31 一路没跟），于是「设置页显示 2.0.0、APK 是 2.31」
 // 自相矛盾——排查版本相关问题时这会把人和 AI 一起带偏（"看的是不是同一个版本？"）。
 // 改版本号时四处一起改：build-all.sh / apk-src/build.sh / AndroidManifest.xml / 这里。
-const serverVersion = "3.56"
+const serverVersion = "3.86"
 
 // logRingCap 日志环形缓冲容量：手机面板只需看最近日志，500 行足够定位问题，
 // 同时保证常驻内存可控（每行几十字节，总量几十 KB）。
@@ -332,6 +332,17 @@ func main() {
 		MonkeycodeCheckinOne: func(ctx context.Context, a *auth.Auth) scheduler.CheckinOutcome {
 			return server.MonkeycodeCheckinOne(ctx, p, a)
 		},
+		// XiaohuanxiongCheckinOne：小浣熊是**积分制**（对话按 token 扣分），
+		// 不签到就没有积分 → 这个域等于不可用。签到链见 xiaohuanxiong.CheckinAll
+		// （每日 300 积分 + 桌面/移动双首登奖励）。
+		XiaohuanxiongCheckinOne: func(ctx context.Context, a *auth.Auth) scheduler.CheckinOutcome {
+			return server.XiaohuanxiongCheckinOne(ctx, p, a)
+		},
+		// LobsteraiCheckinOne：三步链（slot → context → check_in）。
+		// 它的签到是「活动驱动」的，不走 WorkBuddy 那条 daily-checkin。
+		LobsteraiCheckinOne: func(ctx context.Context, a *auth.Auth) scheduler.CheckinOutcome {
+			return server.LobsteraiCheckinOne(ctx, p, a)
+		},
 	})
 	switch {
 	case !cfg.Schedule.TraeCheckinEnabled:
@@ -367,6 +378,27 @@ func main() {
 		log.Printf("token 保活已禁用（schedule.keepalive_enabled=false）")
 	} else {
 		log.Printf("token 保活已启用：%v 点", cfg.Schedule.KeepaliveHours)
+	}
+
+	// openai-compat 实例校验（3.73）。
+	//
+	// 放在启动阶段而不是第一个请求：配置写错（name 含大写、base_url 缺协议、
+	// 与内置域撞名）会让整个实例**静默不工作**，用户只会看到「模型广场里没有
+	// 我配的那个前缀」，而没有任何运行时信号指向配置。启动即退出 + 明确原因
+	// 是唯一不会让人白排查的做法。
+	if cfg.OpenAICompat.Enabled {
+		if err := server.ValidateOpenAICompat(cfg.OpenAICompat.Instances); err != nil {
+			log.Fatalf("openai_compat 配置无效：%v", err)
+		}
+		for _, in := range cfg.OpenAICompat.Instances {
+			// 脱敏：只说名字与端点，不打 key（key 在账号凭据里，不在配置里）。
+			log.Printf("openai-compat 实例已启用：%s → %s", in.Name, in.BaseURL)
+		}
+	} else if len(cfg.OpenAICompat.Instances) > 0 {
+		// 配了实例但总开关关着：这是最容易让人误判「我明明配了为什么不生效」
+		// 的形态，必须显式提示。
+		log.Printf("WARN: openai_compat.enabled=false，%d 个实例配置被忽略（要启用请设 true）",
+			len(cfg.OpenAICompat.Instances))
 	}
 	if !cfg.Schedule.SchoolEnabled {
 		log.Printf("开学季任务已禁用（schedule.school_enabled=false）")
@@ -407,11 +439,18 @@ func main() {
 		MinimaxEnabled: cfg.Minimax.Enabled,
 		// monkeycode realm开关（同风格：modelList据此决定是否列 monkeycode:名单）。
 		MonkeycodeEnabled: cfg.Monkeycode.Enabled,
+		// openai-compat 实例列表（3.73）。空 = 该能力未启用。
+		//
+		// 这里不做校验（校验在 ocValidateInstances，启动时单独调一次并
+		// 决定是 fatal 还是 warn）—— 把校验塞进结构体初始化会让错误
+		// 只能以 panic 形式出现，而配置写错应该是「打印清楚原因后退出」。
+		OpenAICompat: cfg.OpenAICompat.Instances,
 		// Images：/v1/images/* 反代到 chatgpt2api（ChatGPT 网页版 → OpenAI 图片接口）。
 		Images: server.ImagesConfig{
 			Enabled:  cfg.Images.Enabled,
 			Upstream: cfg.Images.Upstream,
 			APIKey:   cfg.Images.APIKey,
+			AppKey:   cfg.Images.AppKey,
 		},
 		// 模型轮转（2.31；2.63 起含跨域聚合）：虚拟模型名 → 候选间按策略选取。
 		// 候选可任意跨域；strategy=health 时按域健康度做跨域故障转移。
@@ -515,6 +554,20 @@ func main() {
 		log.Printf("global realm 已禁用（config global.enabled=false，纯 CN）")
 	}
 	log.Printf("workbuddy2api listening on %s (api_key=%v)", cfg.Listen, cfg.APIKey != "")
+	// ★ 3.59：模型清单预热。冷启动首次 /v1/models 要同步打上游拉 cn/global
+	// 清单（实测 3.01s / 2.57s，热态 13ms），模型广场首次进入会明显卡。
+	// 这里后台先拉一遍，用户点进模型页就命中缓存。
+	//
+	// 延迟 5秒：等监听稳定 + 各域探针跑起来（此时账号池已加载完，
+	// 早于此预热可能因网络未就绪而进 5 分钟负缓存，反而更慢）。
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			h.WarmModels()
+		case <-ctx.Done():
+			return // 期间收到停机信号：不预热
+		}
+	}()
 	// ★ 2.84：排障横幅。放在 listen 之后 —— 此时监听已成功，
 	// 打出来的地址一定是真的能用（而不是"配置里写了但没绑上"）。
 	server.StartupBanner(cfg.Listen, cfg.APIKey != "", cfg.APIKey)

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -11,20 +12,47 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
-// TestGlobalAccountsSkipCheckinTravel gating（活动已放开，见下方两个 activity 用例）：
-// 池内 global 账号在 checkin/travel 两类循环中**零上游调用**；activity 已不再跳过
-// global（PR #45 实测 /v2/report 在 workbuddy.ai code=0 OK）。
+// TestGlobalAccountsSkipCheckinTravel 3.67：**只有 travel 还跳过 global**。
 //
-// fake upstream 全路径统计调用数：global 账号若被误放行，会打到 fake server
-// 的 /daily-checkin /buddy/info 等任意路径，调用数即 >0。
+// 历史：这条测试原本断言 checkin + travel 对 global 都是零上游调用。3.67 解除了
+// checkin 的门控（上游 daily-checkin 已对国际版开放，实测 200 + 25 积分），所以
+// 现在必须分开断言：
+//
+//	checkin → **必须**打上游（漏了就是漏签）
+//	travel  → 仍然零调用（猫猫旅行是 CN 专属玩法）
+//
+// fake upstream 用 404 回应：让 checkin 走「有调用但失败」路径。我们只关心
+// **有没有发请求**，不关心结果 —— 这恰好把「门控是否解除」与「上游是否可用」
+// 两件事解耦：门控没解除时不会有请求，上游不可用时请求照样会发。
 func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
 	fastTravel(t)
 	fastActivity(t)
 
-	var calls atomic.Int32
+	var checkinCalls, travelCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		http.Error(w, "no upstream call expected for global", 404)
+		// ★ 按**具体端点**分类，不能用模糊的 "check"：
+		// global 的 daily-checkin 走 [无 /v2, /v2] 双候选，第一个 404 后会
+		// fallback 到第二个，所以**一次签到会产生 2 次请求**（billingMeterPaths
+		// 的既定行为）。travel 的路径不含 "check"，所以现在 v2 那次会被误记成
+		// travel —— 必须用完整端点名区分。
+		// ★ 分类判据：把「travel 专属端点」单列，其余都算 checkin。
+		//
+		// 为什么不用「路径含 check」：checkin 这条链会打**两类**端点 ——
+		//   POST /billing/meter/daily-checkin       签到本身
+		//   POST /billing/meter/get-user-resource   签到后查余额/解冻冷却
+		// 而 global 的两类都走 [无 /v2, /v2] 双候选，falback 后共 4 次请求。
+		// 只认 "check" 会把 get-user-resource 误算进 travel（实测就是这么红的）。
+		//
+		// 反向列举更稳：travel 打的端点少且固定，checkin 是"其余全部"。
+		isTravelPath := strings.Contains(r.URL.Path, "buddy") ||
+			strings.Contains(r.URL.Path, "travel") ||
+			strings.Contains(r.URL.Path, "cat")
+		if isTravelPath {
+			travelCalls.Add(1)
+		} else {
+			checkinCalls.Add(1)
+		}
+		http.Error(w, "fake", 404)
 	}))
 	defer srv.Close()
 
@@ -32,15 +60,28 @@ func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
 	// 显式 realm=global（下行 Domain 兜底场景在 auth 包单测覆盖，这里直接构造 global）。
 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
 		Domain: "www.workbuddy.ai"})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, GlobalEnabled: true}
+	// ★ BillingBaseGlobal 必须一起指向 fake：global 号走 billingBase() →
+	// globalBillingBase()，只设 BillingBaseCN 会让请求打到**真实上游**
+	// （defaultGlobalBase）。这是本文件最容易犯的错 —— 测试看着绿，其实在拿
+	// 真凭据打真上游。3.67 解除门控后这条从「隐患」变成「一定会踩」。
+	up := &upstream.Client{
+		HTTP:              srv.Client(),
+		ChatBaseCN:        srv.URL,
+		BillingBaseCN:     srv.URL,
+		ChatBaseGlobal:    srv.URL,
+		BillingBaseGlobal: srv.URL,
+		GlobalEnabled:     true,
+	}
 	s := New(Config{Pool: p, Upstream: up})
 
-	// 签到/旅行循环：global 账号不应发起任何上游调用。
 	s.CheckinAll()
-	s.RunTravelNow()
+	if n := checkinCalls.Load(); n == 0 {
+		t.Error("global 账号 checkin 未发出任何上游请求 —— 3.67 已解除该门控")
+	}
 
-	if n := calls.Load(); n != 0 {
-		t.Errorf("global account checkin/travel upstream calls=%d want 0（checkin/travel 仍跳过）", n)
+	s.RunTravelNow()
+	if n := travelCalls.Load(); n != 0 {
+		t.Errorf("global 账号 travel upstream calls=%d want 0（猫猫旅行仍跳过 global）", n)
 	}
 }
 
@@ -70,14 +111,13 @@ func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
 	if len(out) != 1 || out[0].UID != "g1" {
 		t.Fatalf("out=%+v want 1 row for g1", out)
 	}
-	if out[0].Status != CheckinSkipped {
-		t.Errorf("status=%q want skipped（global 门控回执）", out[0].Status)
+	// ★ 3.67：global 不再被门控，回执不能是 skipped(global)。
+	if out[0].Status == CheckinSkipped && out[0].Detail == "global" {
+		t.Errorf("status=%q detail=%q —— global 门控已在 3.67 解除，不该再走这条分支",
+			out[0].Status, out[0].Detail)
 	}
-	if out[0].Detail != "global" {
-		t.Errorf("detail=%q want global", out[0].Detail)
-	}
-	if calls.Load() != 0 {
-		t.Errorf("upstream calls=%d want 0", calls.Load())
+	if calls.Load() == 0 {
+		t.Errorf("upstream calls=%d want >0（global 签到应真的打上游）", calls.Load())
 	}
 }
 

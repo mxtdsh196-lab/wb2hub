@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -108,6 +109,15 @@ func FetchCheckinStatus(ctx context.Context, hc *http.Client, cred Credential) (
 		}
 		return fetchLegacyCheckinStatus(ctx, hc, cred)
 	}
+	// ★ 诊断（3.60）：把上游 campaigns 原始 body 打出来。
+	//
+	// 为什么需要：`Active=false` 有**两种完全不同的成因**——
+	//   a) 上游真没有 CLAIM_BENEFIT 活动（活动结束，正常态）；
+	//   b) 缺头/被降级，上游静默返回空列表或只有 VIEW_DETAILS（我们有 bug）。
+	// 两者在 CheckinStatus 里长得一模一样，不打原始 body 无法区分。
+	// 只用 clipText 截断，不含 token（body 里没有凭证）。
+	log.Printf("[qoder] campaigns raw (realm=%s, %d bytes): %s",
+		cred.Realm, len(body), clipText(string(body), 700))
 	return parseCampaigns(body), nil
 }
 

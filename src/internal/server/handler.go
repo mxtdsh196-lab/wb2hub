@@ -18,12 +18,16 @@ import (
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/logfmt"
 	"workbuddy2api/internal/logring"
+	"workbuddy2api/internal/openaicompat"
 	"workbuddy2api/internal/pool"
+	rl "workbuddy2api/internal/realm"
 	"workbuddy2api/internal/prompt"
 	"workbuddy2api/internal/qoder"
 	"workbuddy2api/internal/scheduler"
 	"workbuddy2api/internal/session"
+	"workbuddy2api/internal/lobsterai"
 	"workbuddy2api/internal/upstream"
+	"workbuddy2api/internal/xiaohuanxiong"
 )
 
 // Config handler 依赖。
@@ -94,9 +98,18 @@ type Config struct {
 	//路由到 minimax分支（同 QoderEnabled风格，作排障逃生门用）。
 	MinimaxEnabled bool
 
-	// MonkeycodeEnabled monkeycode realm路由开关（config monkeycode.enabled，缺省 true）。
+// MonkeycodeEnabled monkeycode realm路由开关（config monkeycode.enabled，缺省 true）。
 	// handler侧闸：为 false时不列 monkeycode:名单、不路由该域请求。
 	MonkeycodeEnabled bool
+
+	// OpenAICompat 通用 OpenAI 兼容上游实例（3.73）。
+	//
+	// 每个实例 = 一个 realm + 一个模型前缀。空/nil = 该能力未启用。
+	//
+	// 为什么是「实例列表」而不是单个配置：一个网关同时接多家兼容平台是
+	// 正常需求（LobsterAI 跑主力 + TokenRouter 做备用），而它们的协议完全
+	// 相同，只是 base_url 与 key 不同 —— 用列表天然支持，无需再开新字段。
+	OpenAICompat []openaicompat.Instance
 
 	// Images 图片接口配置（3.47）：/v1/images/* 反代到 chatgpt2api。
 	// 上游不可用时只影响图片路由，不影响 chat。
@@ -149,6 +162,8 @@ type ImagesConfig struct {
 	Enabled  bool
 	Upstream string
 	APIKey   string
+	// AppKey 上游管理密钥（/v1/admin/* 校验它，不是 APIKey）。
+	AppKey string
 }
 
 // notFoundCooldown 上游 404 的固定短冷却时长。
@@ -183,8 +198,10 @@ const ServiceName = "workbuddy2api"
 // 恰恰就是为了排查那类请求。
 //
 // 优先级：
-//  ① WB2A_DUMP_DIR 环境变量（手动指定目录，方便把文件放到能拿走的位置）
-//  ② os.TempDir()（Android 上就是 App 的 cacheDir，一定可写）
+//
+//	① WB2A_DUMP_DIR 环境变量（手动指定目录，方便把文件放到能拿走的位置）
+//	② os.TempDir()（Android 上就是 App 的 cacheDir，一定可写）
+//
 // 文件名固定 last_request.json，保择覆盖语义与原来一致。
 func dumpReqPath() string {
 	if d := strings.TrimSpace(os.Getenv("WB2A_DUMP_DIR")); d != "" {
@@ -192,6 +209,7 @@ func dumpReqPath() string {
 	}
 	return filepath.Join(os.TempDir(), "last_request.json")
 }
+
 const dumpReqMinBytes = 4 << 20
 
 // Handler 主路由。
@@ -402,18 +420,15 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	}
 	// realm_servable 域可服务维度：不改判活语义（存在性探活保持不变），
 	// 只新增各域可达性供多域部署运维观察（任一域不可用单独告警）。
-	// ★ 列全五个域（2.41 修）：与 /admin/overview 的 realm_servable 同口径。
-	realmServable := map[string]bool{
-		"cn":              h.cfg.Pool.ServableForRealm("cn"),
-		"global":          h.cfg.Pool.ServableForRealm("global"),
-		"codearts":        h.cfg.Pool.ServableForRealm("codearts"),
-		"trae":            h.cfg.Pool.ServableForRealm("trae"),
-		"qoder":           h.cfg.Pool.ServableForRealm("qoder"),
-		"qoder-intl":      h.cfg.Pool.ServableForRealm("qoder-intl"),
-		"minimax":         h.cfg.Pool.ServableForRealm("minimax"),
-		"monkeycode":      h.cfg.Pool.ServableForRealm("monkeycode"),
-		"monkeycode-intl": h.cfg.Pool.ServableForRealm("monkeycode-intl"),
-	}
+	//
+	// ★ 单一真源（3.78）：此前这里是**第三份**硬编码域清单 ——
+	// /admin/overview 的 realm_servable 与 realmTotals 各有一份，这里又抄了一份。
+	// 结果是「加域时漏改其中一处」反复发生：
+	//   · 2.41：trae/qoder 漏列 → 面板那两盏灯恒 0
+	//   · 3.75：realmTotals 漏 openai-compat → 新渠道不显示
+	//   · 3.77：这份漏了 xiaohuanxiong/lobsterai → 面板顶部卡片里看不到新域
+	// 现在统一走 allRealms()，加域只改那一处。
+	realmServable := h.realmServableMap()
 	// 恒无鉴权（负载均衡/编排探活只需 2xx/503 语义），身份靠 service 字段 + X-Service 头双保险。
 	w.Header().Set("X-Service", ServiceName)
 	writeJSON(w, status, map[string]any{
@@ -485,17 +500,13 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		"cooling":        cooling,
 		"disabled":       disabled,
 		"in_flight_full": inFlightFull,
-		"realm_totals": map[string]map[string]int{
-			"cn":              countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
-			"global":          countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
-			"codearts":        countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("codearts")),
-			"trae":            countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("trae")),
-			"qoder":           countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("qoder")),
-			"qoder-intl":      countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("qoder-intl")),
-			"minimax":         countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("minimax")),
-			"monkeycode":      countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("monkeycode")),
-			"monkeycode-intl": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("monkeycode-intl")),
-		},
+		// realm_totals 域分布（3.79）：统一走 realmTotals()，不再就地硬编码。
+		//
+		// ★这已经是第四份副本了：realmTotals() / /admin/overview 的 realm_servable /
+		// /healthz 的 realm_servable / 这里的 realm_totals，各自抄了一份域清单。
+		// 每次加域都要改四处，漏一处就是「面板看不到」或「数字恒 0」。
+		// 现在全部收敛到 allRealmNames()，这一处也不再单独维护。
+		"realm_totals":    h.realmTotals(),
 		"sticky_sessions": sticky,
 		"sticky_bindings": stickyBindings,
 		"sticky_stats":    stickyStats,
@@ -553,6 +564,27 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 		"object": "list",
 		"data":   h.modelList(),
 	})
+}
+
+// WarmModels 预热模型清单缓存（网关启动后异步调用）。
+//
+// ★ 为什么需要（3.59 实测）：/v1/models 的**冷路径**要同步打上游拉 cn/global
+// 等多份清单，实测冷启动 3.01s / 2.57s，而缓存命中后只要 13ms。模型广场首次
+// 进入就卡在这两三秒上（用户反馈「显示了，就是有点慢」）。
+//
+// 启动后先在后台拉一遍，用户第一次点进模型页就直接命中缓存。TTL 1 小时，
+// 之后每小时过期那一次仍会慢，但那是低频可接受；冷启动才是每次开关 App 都会踩的。
+//
+// 失败**不影响任何东西**：内部走的是 fetchDynamicModels 的负缓存逻辑，
+// 拉不到就 5 分钟内不重试，不会把错误冒出去、也不会罚账号。
+func (h *Handler) WarmModels() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("WARN: [models] 预热 panic（已忽略）: %v", r)
+		}
+	}()
+	n := len(h.modelList())
+	log.Printf("[models] 启动预热完成：%d 个模型（缓存 TTL 1h）", n)
 }
 
 // globalModels 国际版（global realm）模型名名单（PLAN §7.2 附录 21 名）——已删。
@@ -797,7 +829,25 @@ func (h *Handler) modelList() []map[string]any {
 	//前缀 `minimax:`。名单为静态表（理由见 minimax_models.go），失败/无号不影响
 	//列出——与 trae同策略：模型是协议能力，不是"当前有没有号"的函数。
 	if h.cfg.MinimaxEnabled {
-		out = append(out, minimaxModelEntries()...)
+		out = append(out, h.minimaxModelEntries()...)
+	}
+	// xiaohuanxiong / lobsterai（3.77）：与 minimax 同策略 —— 探测 + 缓存 + 静态兜底。
+	//
+	// 为什么复用同一套模式而不是各写一份：这三个域的模型目录都是「上游随时
+	// 增减、探测可能失败」的形态，3.72 那次「整域消失」的教训对它们同样适用。
+	//
+	// 为什么放在 openai_compat 之前：内置域优先展示，用户自配渠道排后面。
+	out = append(out, h.xhxModelEntries()...)
+	out = append(out, h.lobModelEntries()...)
+	// OpenAI 兼容上游（3.73）：每个实例一段前缀。
+	//
+	// 为什么放在 minimax 之后：这些是**用户自己配的**渠道，优先级低于内置域。
+	// 顺序不影响功能，只影响模型广场里的展示位置。
+	//
+	// 为什么用 ocModelEntries 而不是内联：它封装了缓存 + stale-while-error
+	// + 静态兜底三件事，内联会让 modelList 变长且难测。
+	for i := range h.cfg.OpenAICompat {
+		out = append(out, h.ocModelEntries(context.Background(), &h.cfg.OpenAICompat[i])...)
 	}
 
 	// 图片模型（3.47）：走 /v1/images/* 反代到 chatgpt2api，**不是 pool 里的账号**。
@@ -848,21 +898,159 @@ func (h *Handler) modelList() []map[string]any {
 	return out
 }
 
+// xhxModelEntries 小浣熊域模型条目（`xiaohuanxiong:` 前缀）。
+//
+// 数据来源见 xiaohuanxiong.CachedModels：探测 1h 缓存 + 失败保留旧值 + 静态兜底。
+// `xhx_source` 透出来源，排障时一眼区分 probe/cache/static。
+//
+// 为什么要从池里挑一个账号：模型目录是**账号级**的（需要 Bearer），
+// 没号时用静态表（模型是协议能力，不是"当前有没有号"的函数）。
+func (h *Handler) xhxModelEntries() []map[string]any {
+	var token string
+	if a := h.cfg.Pool.PickExcludingForRealm(nil, "", "xiaohuanxiong"); a != nil {
+		if c, ok := xhxCredOf(a); ok {
+			token = c.AccessToken
+		}
+	}
+	// ★3.83：8s 而不是 3s。探测首轮含 TLS 握手 + 三条客户端头，
+	// 实测 0.36s 能回，但冷启动/弱网时 3s 会误判失败并记负缓存。
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	client := &xiaohuanxiong.Client{}
+	models, source := client.CachedModels(ctx, token)
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		entry := map[string]any{
+			"id":       "xiaohuanxiong:" + m.ID,
+			"object":   "model",
+			"created":  1753600000,
+			"owned_by": "xiaohuanxiong",
+			"name":     m.Name,
+			"xhx_source": source,
+		}
+		if m.Context > 0 {
+			entry["context_length"] = m.Context
+		}
+		if m.Output > 0 {
+			entry["max_output_tokens"] = m.Output
+		}
+		if m.Reasoning {
+			entry["supports_reasoning"] = true
+		}
+		if m.Images {
+			entry["supports_images"] = true
+		}
+		if m.Default {
+			entry["is_default"] = true
+		}
+		// ★3.83：工具 / 倍率 / 计费 / 标签透出给模型广场。
+		// 实测小浣熊 tool_calls 能穿透（get_weather 已验证），
+		// 统一标 supports_tools，不再让用户误以为它像 minimax 那样没有工具。
+		entry["supports_tools"] = m.Tools
+		if m.BillingMultiplier > 0 {
+			entry["billing_multiplier"] = m.BillingMultiplier
+		}
+		if m.BillingEffectiveMultiplier > 0 {
+			entry["billing_effective_multiplier"] = m.BillingEffectiveMultiplier
+		}
+		if m.BillingStatus != "" {
+			entry["billing_status"] = m.BillingStatus
+		}
+		if m.BillingNote != "" {
+			entry["billing_note"] = m.BillingNote
+		}
+		if m.BillingCategory != "" {
+			entry["billing_category"] = m.BillingCategory
+		}
+if len(m.Tags) >0 {
+			entry["tags"] = m.Tags
+		}
+		// ★3.84：思考默认档位。让用户能区分"默认关"与"不支持"。
+		if m.ThinkingDefault != "" {
+			entry["thinking_default"] = m.ThinkingDefault
+		}
+		if m.ThinkingCanDisable {
+			entry["thinking_can_disable"] = true
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// lobModelEntries LobsterAI 域模型条目（`lobsterai:` 前缀）。
+func (h *Handler) lobModelEntries() []map[string]any {
+	var token string
+	if a := h.cfg.Pool.PickExcludingForRealm(nil, "", "lobsterai"); a != nil {
+		if c, ok := lobCredOf(a); ok {
+			token = c.AccessToken
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client := &lobsterai.Client{}
+	models, source := client.CachedModels(ctx, token)
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		entry := map[string]any{
+			"id":         "lobsterai:" + m.ID,
+			"object":     "model",
+			"created":    1753600000,
+			"owned_by":   "lobsterai",
+			"name":       m.Name,
+			"lob_source": source,
+		}
+		if m.Context > 0 {
+			entry["context_length"] = m.Context
+		}
+		if m.MaxTokens > 0 {
+			entry["max_output_tokens"] = m.MaxTokens
+		}
+		if m.Reasoning {
+			entry["supports_reasoning"] = true
+		}
+		if m.Images {
+			entry["supports_images"] = true
+		}
+		if m.Busy {
+			entry["busy"] = true
+		}
+		if m.CostMultiplier > 0 {
+			entry["cost_multiplier"] = m.CostMultiplier
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // minimaxModelEntries MiniMax域模型条目（`minimax:`前缀）。
 //
-// 与 trae同策略：静态名单 + `minimax_source:"static"`标记，便于排障时
-// 区分「探测来的」与「写死的」。名单与实测依据见 minimax_models.go。
-func minimaxModelEntries() []map[string]any {
-	out := make([]map[string]any, 0, len(minimaxStaticModels))
-	for _, sm := range minimaxStaticModels {
-		out = append(out, map[string]any{
-			"id":             "minimax:" + sm.ID,
+// ★ 3.68：从「纯静态表」改为「探测 + 缓存，静态表兜底」（实现见
+// minimax_models.go 的 minimaxCachedModels）。`minimax_source` 字段透出
+// 数据来源，排障时一眼区分：
+//
+//	probe  探测来的（最新）
+//	cache  探测缓存（1h 内，或已过期但后台正在刷新 —— stale-while-revalidate）
+//	static 静态兜底（从没探到过，或池里没有 minimax 账号）
+//
+// 为什么这个函数要接收 *Handler：探测需要从池里挑一个账号来签名。
+// 与 trae 的纯静态名单不同，这是有状态的查询。
+func (h *Handler) minimaxModelEntries() []map[string]any {
+	models, source := h.minimaxCachedModels()
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		entry := map[string]any{
+			"id":             "minimax:" + m.ID,
 			"object":         "model",
 			"created":        1753600000,
 			"owned_by":       "minimax",
-			"context_length": sm.ContextLength,
-			"minimax_source": "static",
-		})
+			"context_length": m.ContextLength,
+			"minimax_source": source,
+		}
+		if len(m.EffortOptions) > 0 {
+			// 与 global/cn 同口径：把上游声明的思考档位透出，客户端据此渲染下拉。
+			entry["effort_options"] = m.EffortOptions
+		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -1018,6 +1206,15 @@ func (h *Handler) fetchQoderModelsFor(realm string) []qoder.ModelInfo {
 			return e.ids
 		}
 		if !e.lastFail.IsZero() && time.Since(e.lastFail) < modelsFetchFailCooldown {
+			// ★ 3.72：冷却期内**返回旧值**而不是 nil。
+			//
+			// 原来这里直接 return nil，一次网络抖动就会让 qoder 域在接下来
+			// 5 分钟里从模型广场消失（实测 2026-12-11 15:59：global 探测 EOF，
+			// qoder(15) + qoder-intl(18) 一起消失，而 15 秒后上游就恢复了）。
+			// 模型上下线是低频事件，给旧值远比给空值合理。
+			if len(e.ids) > 0 {
+				return e.ids
+			}
 			return nil
 		}
 	}
@@ -1486,6 +1683,53 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// ── OpenAI 兼容上游分流（3.73）──
+		//
+		// ★ 必须放在所有**字面量 realm 比较之前**：这里的 realm 是配置里的
+		// 动态实例名（lobsterai / tokenrouter / 任意），不可能穷举进 switch。
+		// 用「查配置」判断，命中即走通用透传路径。
+		//
+		// 处理结构与 minimax/codearts 逐行同构（成功记账 + 粘性绑定 / 分类错误
+		// 走 applyErrorPolicy + 换号 / 传输层走连败兜底），避免分叉出不同的错误策略。
+		// ★3.85：内置域优先。
+		//
+		//3.76预置的 compat实例里有个叫 lobsterai的，与3.77的内置域**同名**。
+		//不先排除内置域的话，`lobsterai:xxx`会被 compat接管，走到
+		// ocCredOf读不到 API Key，报「凭据里没有 API Key」——
+		//而账号其实是内置域格式导入的（cookie鉴权）。
+		if rl.IsBuiltin(realm) {
+			// 内置域：跳过 compat分流，交给下面按 realm字面量的分支。
+		} else if in := h.ocInstanceByName(realm); in != nil {
+			ocerr := h.ocChat(r.Context(), w, acct, in, body, peek.Stream)
+			if ocerr == nil {
+				h.cfg.Pool.NoteSuccess(acct.UID)
+				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+				if stickyKey != "" && h.cfg.Session != nil {
+					h.cfg.Session.Bind(stickyKey, acct.UID)
+				}
+				st.status = http.StatusOK
+				return
+			}
+			var oue *upstream.Error
+			if errors.As(ocerr, &oue) {
+				lastErr = oue
+				h.applyErrorPolicy(acct.UID, oue.Kind, oue.Msg, bareModel, oue)
+				fail(acct.UID)
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
+			// 传输层错误：连败兜底（与 minimax/codearts 同口径）。
+			st.status = http.StatusServiceUnavailable
+			lastErr = ocerr
+			h.cfg.Pool.NoteFailures(acct.UID)
+			fail(acct.UID)
+			if !rotateBackoff(i, r.Context()) {
+				break
+			}
+			continue
+		}
 		// ── minimax域分流（WB2Hub扩展）：realm=="minimax"的请求走 MiniMax Code上游契约
 		//（三签名 +建会话 + agent-stream域 SSE）。与 trae/qoder同为"独立凭据域"，
 		//复用同一账号池/粘性/冷却账本，处理结构与它们逐行同构 ——便于几处一起读、
@@ -1525,6 +1769,51 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// ── xiaohuanxiong / lobsterai 域分流（3.77）────────────────────────
+		//
+		// 这两个域与 minimax 结构同构（同一账号池 / 粘性 / 冷却账本），
+		// 但有一个**关键优势**：它们是标准 OpenAI 协议，工具调用能穿透
+		// （minimax 是 agent 黑盒，拿不到 tool_calls）。
+		//
+		// 差异点全部在各自包里：
+		//   · 小浣熊：三客户端头 + 业务信封 + refresh 后要 iam/confirm
+		//   · LobsterAI：动态 UA + 两能力头 + 五字段续期
+		if realm == "xiaohuanxiong" || realm == "lobsterai" {
+			var derr error
+			if realm == "xiaohuanxiong" {
+				derr = h.xhxChat(r.Context(), w, acct, body, bareModel, peek.Stream, st)
+			} else {
+				derr = h.lobChat(r.Context(), w, acct, body, bareModel, peek.Stream, st)
+			}
+			if derr == nil {
+				h.cfg.Pool.NoteSuccess(acct.UID)
+				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+				if stickyKey != "" && h.cfg.Session != nil {
+					h.cfg.Session.Bind(stickyKey, acct.UID)
+				}
+				st.status = http.StatusOK
+				return
+			}
+			var duerr *upstream.Error
+			if errors.As(derr, &duerr) {
+				lastErr = duerr
+				h.applyErrorPolicy(acct.UID, duerr.Kind, duerr.Msg, bareModel, duerr)
+				fail(acct.UID)
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
+			// 传输层错误：连败兜底（与 minimax/qoder 分支同口径）。
+			st.status = http.StatusServiceUnavailable
+			lastErr = derr
+			h.cfg.Pool.NoteFailures(acct.UID)
+			fail(acct.UID)
+			if !rotateBackoff(i, r.Context()) {
+				break
+			}
+			continue
+		}
 		// ── codearts域分流（WB2Hub扩展）：realm=="codearts"的请求由
 		// codearts.Manager 认证链（AK/SK/SecurityToken 签名）处理，与
 		// WorkBuddy token 链正交。全链路（含排队/鉴权重试）在 codeartsChat
@@ -1543,8 +1832,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			var cuerr *upstream.Error
 			if errors.As(cerr, &cuerr) {
 				// 与主循环同口径：分类错误 → 记账 + 换号；传输层 → 连败兜底。
-				if cuerr.Kind == upstream.ErrServer && cuerr.Msg == "" {
-					// 防御：ErrServer 无 msg 时按本地 Classify 兜底
+				if cuerr.Kind == upstream.ErrServer && cuerr.Msg == "" && cuerr.Status > 0 {
+					// 防御：ErrServer 且无 msg 时按本地 Classify 兜底重判。
+					//
+					// 原来这里是个空 if：注释声称会兜底，实际什么也没做。后果是
+					// codearts 侧若把一个 429/401 误包成「ErrServer + 空 msg」，
+					// applyErrorPolicy 会按 ErrServer 喂熔断计数——真正的限流/欠费
+					// 反而把账号熔断掉。用 Status 重跑一次 Classify 修正 Kind。
+					if k := upstream.Classify(cuerr.Status, ""); k != upstream.ErrServer {
+						cuerr.Kind = k
+					}
 				}
 				lastErr = cuerr
 				h.applyErrorPolicy(acct.UID, cuerr.Kind, cuerr.Msg, bareModel, cuerr)
@@ -2019,11 +2316,6 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			return
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.cfg.SoftCooldown, "account fault (14017)")
-		// ★ 14017 自愈：国际版账号的「trial 未激活」多数只是**还没领过一次性 trial
-		// 加油包**（global 专属 POST /billing/ide/trial）。这一步网关代做即可，
-		// 不必让用户去官方 App 反复重登（见 trial_heal.go）。
-		// 异步 + 每账号节流；失败只落日志，不改变本处的判罚语义。
-		h.tryHealTrialAccount(uid, "14017")
 		// ★ 14017 自愈：global 账号「trial 未激活」很可能是**还没领过一次性 trial
 		// 加油包**（POST /billing/ide/trial）。声称的有效 remedial 动作是让用户
 		// 「退出账号重新登录」，但真正的注册体是这个 trial 端点 —— 网关能代做。

@@ -100,14 +100,25 @@ public class AccountsPage extends Page {
     /** kindRow 顶层分类药丸行。 */
     private LinearLayout kindRow;
     private String platformFilter = "all";
-    /**
-     * regionFilter 二级筛选：所选平台下的**区域**（realm 值，或 "all"）。
-     *
-     * 只在平台确实有多个区域时才有意义（WorkBuddy / MonkeyCode）；单一区域的平台
-     * 整行隐藏，值恒为 "all"。取 realm 名做键而不是另编一套 id，是为了让
-     * activeRealm() 能直接把区域名当 realm 用。
-     */
-    private String regionFilter = "all";
+ /** regionFilter二级筛选：所选平台下的**区域**（realm值，或 "all"）。
+ *
+ *只在平台确实有多个区域时才有意义（WorkBuddy / MonkeyCode）；单一区域的平台
+ *整行隐藏，值恒为 "all"。取 realm名做键而不是另编一套 id，是为了让
+ * activeRealm()能直接把区域名当 realm用。
+ */
+ private String regionFilter = "all";
+
+ /**
+ * pillKeys已经创建过的一级药丸 key（3.76）。
+ *
+ *为什么要记：openai-compat的实例名来自**服务端配置**（lobsterai /
+ * tokenrouter /任意），编译期不可能枚举。所以药丸要**动态补**——
+ *从 /admin/accounts返回的 realm里发现没见过的，就补一个。
+ *
+ *用集合去重而不是每次重建整行：重建会让用户正在点的药丸闪一下、
+ *也会丢掉滚动位置。
+ */
+ private final java.util.Set<String> pillKeys = new java.util.HashSet<>();
     private String query = "";
     /** loadGen 请求世代号：搜索/切域时自增，用于丢弃乱序返回的过期响应。 */
     private int loadGen;
@@ -192,6 +203,11 @@ public class AccountsPage extends Page {
         mkPlatformPill(c, filterRow, "qoder", "Qoder");
         mkPlatformPill(c, filterRow, "minimax", "MiniMax");
         mkPlatformPill(c, filterRow, "monkeycode", "MonkeyCode");
+		// 3.79：两个新平台。**药丸是固定存在的**，不依赖「有没有账号」——
+		// 否则用户导入账号前根本看不到入口，也就无法确认这个域已经接好了。
+		// （3.76 的动态补丸仍保留，用于 openai-compat 那种配置里才有的实例名。）
+		mkPlatformPill(c, filterRow, "xiaohuanxiong", "小浣熊");
+		mkPlatformPill(c, filterRow, "lobsterai", "LobsterAI");
         android.widget.HorizontalScrollView filterScroll = new android.widget.HorizontalScrollView(c);
         filterScroll.setHorizontalScrollBarEnabled(false);
         filterScroll.addView(filterRow);
@@ -309,22 +325,64 @@ public class AccountsPage extends Page {
         return pill;
     }
 
-    /** mkPlatformPill 一级药丸：切平台时重置二级区域并重载列表。 */
+    /** mkPlatformPill一级药丸：切平台时重置二级区域并重载列表。 */
     private void mkPlatformPill(Context c, LinearLayout row, final String key, String label) {
-        final TextView pill = mkPill(c, label);
-        pill.setTag(key);
-        paintFilter(c, pill, key.equals(platformFilter));
+ final TextView pill = mkPill(c, label);
+ pill.setTag(key);
+ pillKeys.add(key);
+ paintFilter(c, pill, key.equals(platformFilter));
         pill.setOnClickListener(v -> {
             if (key.equals(platformFilter)) return; // 重复点不重建、不重载
             platformFilter = key;
             regionFilter = "all";                 // 换平台后二级回到「全部区域」
             repaintPills(row, platformFilter);
-            rebuildRegionRow(c);
-            load(false);
-        });
-        row.addView(pill);
-        row.addView(Ui.gap(c, Design.GAP_SM - 2f));
-    }
+ rebuildRegionRow(c);
+ load(false);
+ });
+ row.addView(pill);
+ row.addView(Ui.gap(c, Design.GAP_SM -2f));
+ }
+
+ /**
+ * ensureDynamicPills从账号列表里发现未知 realm，动态补一级药丸（3.76）。
+ *
+ * ──为什么需要它 ──────────────────────────────────────────────
+ *
+ * openai-compat的实例名来自**服务端配置**（config.json的
+ * openai_compat.instances[].name），编译期不可能枚举。而面板的一级
+ *筛选药丸是写死的7个平台 ——于是用户配了实例、导入了 Key、模型广场
+ *也能用，**筛选栏里却永远看不到那个平台**，只能从「全部」里翻。
+ *
+ * ──为什么从 accounts推断而不是另开接口 ────────────────────────
+ *
+ * /admin/accounts返回的每条账号都带 realm字段，而 compat账号的
+ * realm就是实例名（导入时由 SetRealmForCompat设）。所以「账号列表里
+ *出现过的 realm」就是「当前真有账号的域」——比另加一个 /realms
+ *接口少一次往返，也不会出现两边不一致。
+ *
+ *代价：**该域一个账号都没有时，药丸不会出现**。这是刻意的 ——空药丸
+ *点进去必然是空列表，反而让用户以为坏了。域存在但没号的情况，
+ *首页「上游域」卡片会显示「未配置」。
+ */
+ private void ensureDynamicPills(List<Map<String, Object>> accounts) {
+ if (accounts == null || accounts.isEmpty()) return;
+ boolean added = false;
+ for (Map<String, Object> a : accounts) {
+ String r = Json.str(a, "realm", "");
+ if (r.isEmpty() || pillKeys.contains(r)) continue;
+ //已知的合并平台子域：它们的药丸是 wb / qoder / monkeycode，
+ //再为子域单独出一个药丸会让同一个号出现两次筛选入口。
+ if ("cn".equals(r) || "global".equals(r)
+ || "qoder-intl".equals(r) || "monkeycode-intl".equals(r)) continue;
+ //药丸标签直接用 realm名：实例名本身就是用户起的标识（lobsterai /
+ // tokenrouter），再编一个中文名反而要靠映射表维护。
+ mkPlatformPill(ctx, filterRow, r, r);
+ added = true;
+ }
+ if (!added) return;
+ //补完后重画一遍选中态：新药丸是默认未选中样式，旧药丸要保持高亮。
+ repaintPills(filterRow, platformFilter);
+ }
 
     /** mkRegionPill 二级药丸：只改区域过滤，不动一级。 */
     private void mkRegionPill(Context c, LinearLayout row, final String key, String label) {
@@ -771,8 +829,13 @@ AccountCard card = cards.get(uid);
     }
 
     private void render(Map<String, Object> d, String rf, String q) {
-        List<Map<String, Object>> accounts = Json.arrOfMaps(d, "accounts");
-        int count = (int) Json.num(d, "count", accounts.size());
+ List<Map<String, Object>> accounts = Json.arrOfMaps(d, "accounts");
+ // ★3.76：从账号里发现**没见过的 realm**，动态补一级药丸。
+ //
+ //为什么放在 render（而不是 build）：实例名来自服务端配置，build时
+ //根本不知道有哪些。只有拿到账号列表才可能知道。
+ ensureDynamicPills(accounts);
+ int count = (int) Json.num(d, "count", accounts.size());
         int total = (int) Json.num(d, "total", accounts.size());
 
         boolean filtered = !"all".equals(rf) || !q.isEmpty();

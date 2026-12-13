@@ -28,8 +28,15 @@ ANDROID_JAR=$SDK/platforms/android-34/android.jar
 OUT=${OUT_DIR:-/tmp/wb2hub_build}
 DIST=${DIST_DIR:-$PROJ/dist}
 SO=${SO_PATH:-$PROJ/libwb2hub.so}
+# ★ 未显式指定 SO_PATH 时，会 fallback 到仓库内的 libwb2hub.so —— 这个文件
+#   长期没人更新（3.58 事故：它停在 11-23，装到机上的网关没有 monkeycode 路由，
+#   LoadDir 认不出新凭据段，23 个账号只加载出 15 个，表现为"号凭空消失"）。
+#   这里至少把来源和时间打出来，别让它再悄悄发生。
+if [ -z "${SO_PATH:-}" ]; then
+  echo "   WARN: 未传 SO_PATH，改用仓库内 $SO（mtime $(date -r "$SO" +'%F %T' 2>/dev/null)）——确认是最新构建" >&2
+fi
 TRAE_SO=${TRAE_SO_PATH:-$PROJ/libtrae2api.so}
-VERSION=3.56
+VERSION=3.86
 AAPT2=$(command -v aapt2 || echo $BT/aapt2)
 D8=$BT/d8
 APKSIGNER=$(command -v apksigner || echo $BT/apksigner)
@@ -107,6 +114,18 @@ if [ -n "$STRIP" ] && [ -x "$STRIP" ]; then
   _after=$(stat -c%s "$OUT/root/lib/arm64-v8a/libwb2hub.so")
   echo "   strip: $_before → $_after bytes"
 fi
+
+# ★ 产物指纹校验（3.58 事故的硬闸门）：仅靠上面那条 WARN 提醒不够，
+#   人一眼扫过去就漏了。这里把版本串当指纹，打进去的二进制里没有它就直接
+#   中止 —— 宁可打包失败，也不要再产出一个"路由 404 + 账号消失"的包。
+# 注意必须 -F：版本串带 '.'，grep 默认按正则解释，'.' 会匹配任意字符，
+# 旧二进制里随便一个 "3x58" 就能骗过校验（第一次写这闸门时就踩了这一脚）。
+if ! grep -qaF -- "$VERSION" "$OUT/root/lib/arm64-v8a/libwb2hub.so"; then
+  echo "FATAL: 网关二进制里没有版本串 '$VERSION'，几乎可以肯定拿了旧 SO（源=$SO）" >&2
+  echo "       检查 SO_PATH，或重新编译：见 SO 构建脚本" >&2
+  exit 1
+fi
+echo "   ✓ SO 指纹校验通过（含 $VERSION）"
 
 # 图片上游（chatgpt2api）：CGO_ENABLED=0 静态编译，App 侧直接 exec
 if [ -f "$PROJ/libc2a.so" ]; then

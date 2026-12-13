@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,25 @@ type Config struct {
 	// 判据之前，否则永远被当成 no credentials 跳过。
 	MonkeycodeCheckinOne func(ctx context.Context, a *auth.Auth) CheckinOutcome
 
+	// XiaohuanxiongCheckinOne 对**单个**小浣熊账号执行签到（3.77）。
+	//
+	// ★与 minimax/monkeycode 同因：本域的 token 全在 xiaohuanxiong 凭据段里，
+	// 顶层 accessToken/refreshToken 恒为空 —— 不在「顶层 refreshToken 非空」
+	// 判据之前分派，会被当成 "no credentials" 而永远签不到。
+	//
+	// 本域签到是「GET setting_info + 双首登奖励」三步链（见 xiaohuanxiong.CheckinAll）。
+	//
+	// nil = 未接线：小浣熊账号在 CheckinAll 里仍记 skipped（零回归）。
+	XiaohuanxiongCheckinOne func(ctx context.Context, a *auth.Auth) CheckinOutcome
+
+	// LobsteraiCheckinOne 对**单个** LobsterAI 账号执行签到（3.77）。
+	//
+	// 同因：凭据在 lobsterai 段里，顶层恒空。
+	// 本域签到是**三步链**（slot → context → check_in），见 lobsterai.Checkin。
+	//
+	// nil = 未接线：LobsterAI 账号在 CheckinAll 里仍记 skipped。
+	LobsteraiCheckinOne func(ctx context.Context, a *auth.Auth) CheckinOutcome
+
 	// NowFn 注入"当前时刻"（**仅测试用**，生产留 nil 走 time.Now）。
 	//
 	// ★ 为什么需要它（2.31 修的真实缺陷）★
@@ -231,6 +251,17 @@ func (s *Scheduler) RetryStates() map[string]taskledger.RetryState {
 		return nil
 	}
 	return s.ledger.RetryStates()
+}
+
+// LastSlots 各类任务最近一次被标记的槽位（3.61）。nil 台账返回 nil。
+//
+// 方法名与签名对齐 server.TaskLedgerReader：*Scheduler 结构上直接满足该接口，
+// main 里不必写适配器。
+func (s *Scheduler) LastSlots() map[string]string {
+	if s == nil || s.ledger == nil {
+		return nil
+	}
+	return s.ledger.LastSlots()
 }
 
 // New 构建。
@@ -544,6 +575,7 @@ func (s *Scheduler) runCatchUp(ctx context.Context) {
 		{taskQoderCheckin, s.cfg.QoderCheckinHours, s.cfg.QoderCheckinDisabled},
 	}
 	var due []taskKind
+	var marks []catchUpMark // 补跑完成后要回填的「昨天槽位」（3.61b）
 	for _, g := range groups {
 		if g.dsp || len(g.hours) == 0 {
 			continue
@@ -560,7 +592,36 @@ func (s *Scheduler) runCatchUp(ctx context.Context) {
 			}
 		}
 		if best < 0 {
-			continue // 今天的槽位都还没到
+			// ★ 3.36：今天槽位都还没到（典型：凌晨 0~9 点开机）。此时要回头看
+			//**昨天最后一个槽位**有没有漏 —— 否则「21:00 关机、次日凌晨开机」
+			// 这个每天都在发生的场景会让昨晚那档永久丢失（3.35 只修了同一天内）。
+			//
+			// 只补昨天最后一个槽位，不补更早：签到类任务是幂等的，但往上追多日
+			// 只会连打上游（看着像刷量），且补签历史日的收益本来就不存在。
+			yday := now.AddDate(0, 0, -1)
+			ybest := -1
+			for _, h := range g.hours {
+				if h >= 0 && h <= 23 && h > ybest {
+					ybest = h
+				}
+			}
+			if ybest >= 0 && s.ledger.SlotMissedOn(kindName(g.kind), yday, now, ybest) {
+				log.Printf("[scheduler] 补跑：%s 昨日 %02d:00 槽位错过（进程当时不在线），立即执行",
+					kindName(g.kind), ybest)
+				due = append(due, g.kind)
+				// ★ 补跑也要在跑完后**标记昨天的槽位**（3.61b）。
+				//
+				// 不标的话每次启动都会重复补同一档：实测 last_slots.keepalive
+				// 一直停在 2026-11-29|22，而 3.59 的启动日志已经出现过
+				// "补跑：keepalive 昨日 22:00" —— 说明跑了但没记，下次开机又跑一遍，
+				// 每次都白打一轮上游。
+				//
+				// 为什么不能靠 dispatch 里的 MarkSlot：它按 `started`（=现在）取
+				// lastDueHour，14:10 启动时 22 点还没到 → 返回 -1 → 不标记。
+				// 所以这里显式记到 yday 上，用 ybest作为小时。
+				marks = append(marks, catchUpMark{kind: g.kind, day: yday, hour: ybest})
+			}
+			continue // 今天的槽位还没到，交给正常排程
 		}
 		if s.ledger.SlotMissed(kindName(g.kind), now, best) {
 			log.Printf("[scheduler] 补跑：%s 今日 %02d:00 槽位错过（进程当时不在线），立即执行", kindName(g.kind), best)
@@ -573,6 +634,17 @@ func (s *Scheduler) runCatchUp(ctx context.Context) {
 	// 复用 runBatch（并行派发 + 等收尾）：补跑与正常触发走同一条执行路径，
 	// 台账/重试/日志口径天然一致，不另写一套。
 	s.runBatch(ctx, due)
+	// 补跑收尾后再标记「昨天那档已补」，避免下次启动重复补跑（3.61b）。
+	for _, m := range marks {
+		s.ledger.MarkSlot(kindName(m.kind), m.day, m.hour)
+	}
+}
+
+// catchUpMark 记一笔「补跑完成后要回填的槽位」：目标是**昨天**那一天。
+type catchUpMark struct {
+	kind taskKind
+	day  time.Time
+	hour int
 }
 
 // Run 主循环，阻塞直到 ctx 取消。
@@ -637,20 +709,51 @@ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 	if s.takeRetryTrigger(k, started) {
 		trigger = triggerRetry
 	}
-	// ★ 记录"这个槽位已被触发"（2.30 补跑用）。必须在 runTask **之前** 写：
-	// 补跑的语义是"这个时刻的任务没跑过"，而不是"跑成功了"——
-	// 若放在之后，跑挂了的槽位会在下次启动被当成"没跑过"再补一次，
-	// 与 PlanRetry 的失败重试叠成双重触发。
+	// ★ 槽位标记必须放在**任务真正跑完之后**（3.61 修，事故复盘见下）。
 	//
-	// 只记"最近一个已过槽位"的小时（与 runCatchUp 的取法一致），
-	// 这样正常触发与补跑写进去的键口径相同。
-	if s.ledger != nil {
+	// 原设计（2.30）把它放在 runTask **之前**，理由是「补跑的语义是『这个时刻的
+	// 任务没跑过』而非『跑成功了』，放之后会让跑挂的槽位被重复补跑，与 PlanRetry
+	// 叠成双重触发」。
+	//
+	// 这个理由在服务器上成立，在**手机上是错的**：dispatch 由 timer 触发，
+	// MarkSlot 是一次立刻落盘的小 IO；紧随其后的 runTask 要打上游、耗时几秒到
+	// 几十秒。而手机在息屏/后台时会被系统冻结（本机实测 App Standby
+	// bucket=5 NEVER，前台服务也会被冻）。于是常见的真实序列是：
+	//
+	//   MarkSlot 落盘成功 → runTask 开始 → 进程被冻结 → 任务永远做不完
+	//   → recordRun 没执行 → 但槽位已标记"跑过" → 补跑判定认为已签
+	//   → **当天永久漏签，台账看起来还一切正常**
+	//
+	// 实测证据：12-03 00:00 槽位就是这么丢的 —— lastSlot 已是 12-03|0
+	// （所以启动补跑不补），而 runs.checkin 仍停在 12-01（根本没跑完）。
+	//
+	// 权衡：后标记的代价是「跑成功但落盘失败」时会重复补跑一次。签到类任务本身
+	// 幂等（already 分支无害），重复一次的损失远小于整天不签。
+	// panic 也一并兜住：否则 goroutine 直接崩，recordRun 与标记全部丢失。
+	// 只有**没 panic 地跑完**才标记槽位。
+	//
+	// panic = 任务在中途崩了（含 nil 指针、越界这类真故障），这一轮显然没完成，
+	// 必须让下次启动/下次判定能补跑。若此时也 MarkSlot，就又回到"跑挂了却
+	// 当成跑过"的老毛病。反之，正常返回但结果全 fail 时**仍然标记** ——
+	// 失败重试由 PlanRetry 负责，这里再叠加一次补跑就是双重触发。
+	var t runTally
+	finished := true
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[scheduler] %s 执行 panic（已兜住，按失败记账，不标记槽位）: %v", kindName(k), r)
+				t = runTally{}
+				finished = false
+			}
+		}()
+		t = s.runTask(ctx, k)
+	}()
+	s.recordRun(k, trigger, started, t)
+	if s.ledger != nil && finished {
 		if h := lastDueHour(started, s.hoursFor(k)); h >= 0 {
 			s.ledger.MarkSlot(kindName(k), started, h)
 		}
 	}
-	t := s.runTask(ctx, k)
-	s.recordRun(k, trigger, started, t)
 }
 
 // lastDueHour 返回 hours 中"不晚于 t 的最大小时"；没有（全在未来）返回 -1。
@@ -839,6 +942,71 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
+		// xiaohuanxiong / lobsterai（3.77）：同一族 —— 凭据在段里，顶层恒空。
+		//
+		// 这两个域的签到语义与 WorkBuddy 完全不同：
+		//   · 小浣熊是「GET setting_info 触发每日 300 积分」+ 双首登奖励
+		//   · LobsterAI 是「slot → context → check_in」三步链
+		// 所以必须各自走自己的 CheckinOne，不能落到下面 WorkBuddy 那条链。
+		if a != nil && (a.Realm() == "xiaohuanxiong" || a.Realm() == "lobsterai") {
+			var fn func(context.Context, *auth.Auth) CheckinOutcome
+			var name string
+			if a.Realm() == "xiaohuanxiong" {
+				fn, name = s.cfg.XiaohuanxiongCheckinOne, "xiaohuanxiong"
+			} else {
+				fn, name = s.cfg.LobsteraiCheckinOne, "lobsterai"
+			}
+			if fn == nil {
+				oc.Status, oc.Detail = CheckinSkipped, name+" 未接线"
+				skipN++
+			} else {
+				oc = fn(context.Background(), a)
+				switch oc.Status {
+				case CheckinOK:
+					okN++
+				case CheckinAlready:
+					alreadyN++
+				case CheckinSkipped:
+					skipN++
+				default:
+					failN++
+				}
+			}
+			out = append(out, oc)
+			continue
+		}
+		// ★3.80：未知域拦截（运行期兜底）。
+		//
+		//上面各域的分派是逐个 if写的，加域时忘记补分支的后果极隐蔽：
+		//新域账号带着 refreshToken通过下面那关 →走到 WorkBuddy链 →
+		//打 daily-checkin到错误的上游 →401 →喂连败 →账号慢慢被判死。
+		//
+		//所以这里先问一句「这个域认识吗」，不认识就直接 skip并打 WARN，
+		//绝不让请求打到错误的上游。（配套穷举测试见 checkin_dispatch_test.go）
+		if a != nil && !CheckinDispatchKnown(a.Realm()) {
+			oc.Status, oc.Detail = CheckinSkipped, "未知域，未接签到（跳过以免打错上游）"
+			skipN++
+			log.Printf("WARN: [checkin]域 %q没有签到实现，已跳过 acct=%s ——加域时请补 scheduler.checkinKind",
+				a.Realm(), a.UID)
+			out = append(out, oc)
+			continue
+		}
+		// ★3.80：未知域拦截（运行期兜底）。
+		//
+		//上面各域的分派是逐个 if写的，加域时忘记补分支的后果极隐蔽：
+		//新域账号带着 refreshToken通过下面那关 →走到 WorkBuddy链 →
+		//打 daily-checkin到错误的上游 →401 →喂连败 →账号慢慢被判死。
+		//
+		//所以这里先问一句「这个域认识吗」，不认识就直接 skip并打 WARN，
+		//绝不让请求打到错误的上游。（配套穷举测试见 checkin_dispatch_test.go）
+		if a != nil && !CheckinDispatchKnown(a.Realm()) {
+			oc.Status, oc.Detail = CheckinSkipped, "未知域，未接签到（跳过以免打错上游）"
+			skipN++
+			log.Printf("WARN: [checkin]域 %q没有签到实现，已跳过 acct=%s ——加域时请补 scheduler.checkinKind",
+				a.Realm(), a.UID)
+			out = append(out, oc)
+			continue
+		}
 		if a == nil || a.RefreshTokenValue() == "" {
 			oc.Status, oc.Detail = CheckinSkipped, "no credentials"
 			skipN++
@@ -898,30 +1066,51 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			continue
 		}
 		if !a.IsWorkBuddyRealm() {
+			// ★3.80：这里是一道**兜底闸** ——非 WorkBuddy域不能打 WorkBuddy的
+			// daily-checkin（必然401且会把好号喂进连败冷却）。
+			//
+			//但它同时是个「静默漏签」点：新增一个域、忘了在上面加签到分派时，
+			//该域的账号每天都会被记成 skipped，而用户只看到「签到跳过」，
+			//不会想到是代码没接。
+			//
+			//所以这里打 WARN，并在 realm_guard_test里锁住「每个内置域都必须
+			//显式分派」——两者一起，漏改会立刻可见。
+			log.Printf("WARN: [scheduler]域 %q没有签到分派（落到兜底闸，已跳过）—— "+
+				"若是新加的内置域，请到 CheckinAll补一段分派并给 Config加 *CheckinOne",
+				a.Realm())
 			oc.Status, oc.Detail = CheckinSkipped, "non-workbuddy realm"
 			skipN++
 			out = append(out, oc)
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系/任务中心，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是 D5 逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
-			oc.Status, oc.Detail = CheckinSkipped, "global"
-			skipN++
-			out = append(out, oc)
-			continue
-		}
+		// ★ 3.67：global 门控已解除 —— 上游 daily-checkin 对国际版**已开放**。
+		//
+		// 历史：D4 定这条门控时 global 确实没有签到体系（注释原文「无签到体系/
+		// 任务中心」），跳过是为了不发无意义的请求。但上游后来放开了，门控没跟着
+		// 撤，结果 4 个 global 号每天白漏签。
+		//
+		// 实测证据（2026-12-11 22:22，手打真实上游）：
+		//
+		//	POST https://www.workbuddy.ai/billing/meter/daily-checkin
+		//	→ 200 {"code":0,"msg":"OK","data":{"credit":25,"daily_credit":25,
+		//	       "streak_days":1,"cumulative_days":1}}
+		//
+		//	其余 3 个 global 号 → 400 {"code":10001,"msg":"今天已签到"}（幂等拒绝）
+		//
+		// 两条都证明「这个域有签到」。upstream 层的 checkinMeterPaths() 对 global
+		// 早就返回 [无/v2, /v2] 双候选（国际版首选无 /v2），说明上游层一直准备着，
+		// 只是被这行门控挡住。
+		//
+		// ★ 为什么保留 travel 的 global 门控不动（travel.go:110）：
+		// 猫猫旅行是 CN 专属运营活动，global 确实没有这个玩法。两个门控当初一起
+		// 加的，但现在只有 checkin 这一半过期了 —— 一起删会让 global 去打不存在的
+		// 端点、白吃 404 并拉高失败率。
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
 		if a.NeedsRefresh(checkinRefreshSkew) {
 			if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					if s.cfg.Pool.NoteSessionDead(st.UID) {
-						log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-					}
-				}
+				// ★ 3.66：与保活同一分级入口（唯一真源）——只有「上游明确吊销」
+				// 才累计判死计数，网络抖动/闪断/HTML 401 不记账。
+				s.noteRefreshFailure("checkin", st, err)
 				// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
 				// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
 				if a.NeedsRefresh(0) {
@@ -1268,6 +1457,28 @@ func (s *Scheduler) markRewardClaimed(uid string) {
 // 上游抖动，6h 足以让抖动过去；而真死的号 6h 一次的成本也可忽略。
 const disabledRetryInterval = 6 * time.Hour
 
+// keepaliveAccountGapMin / Max 保活批量刷新时**账号之间**的随机间隔。
+//
+// ★ 3.66：RunKeepaliveNow 此前是零延迟背靠背刷全池 —— 24 个账号在毫秒级间隔内
+// 连续 POST /v2/plugin/auth/token/refresh。上游同源项目 workbuddy2api-hub #92
+// 用实测数据钉死了这个形态的危害：
+//
+//	保活刷新相邻间隔  最小 2.0s / 中位 5.0s / 43% 在 5s 内
+//	→ 25 个账号里 15 个被上游停用，失效 100% 集中在 22:00 保活批次
+//
+// 同一个仓库的签到分支有 30–600s 错峰（#94），保活分支一行 sleep 都没有，
+// 这就是差异所在。我们这台机器账号少（WorkBuddy 域 14 个），不需要签到那种
+// 分钟级错峰，但**必须**打散同一秒内的密度：
+//
+//	1.5s 下界：足够让上游看到的是「分散的几次刷新」而不是「一次批量操作」；
+//	3.0s 上界：14 个号最多多花 42s，定时任务无人感知。
+//
+// 取随机而非固定：固定间隔本身就是一种可识别的机器特征。
+const (
+	keepaliveAccountGapMin = 1500 * time.Millisecond
+	keepaliveAccountGapMax = 3000 * time.Millisecond
+)
+
 // disabledRetryDue 判断一个已判死账号是否到了复查时间。
 //
 // 判据只有一个源：disabledAt（3.05 引入，随 state.json 持久化）。
@@ -1291,11 +1502,73 @@ func disabledRetryDue(st pool.Status) bool {
 	return time.Since(*st.DisabledAt) >= disabledRetryInterval
 }
 
+// keepaliveAccountGap 返回本次账号间应等待的随机时长。
+//
+// 用 math/rand 而不是固定值：固定间隔本身就是机器特征。Go 1.20+ 的全局
+// rand 已自动播种，无需手动 Seed（本项目 go.mod 是 1.22.5）。
+// 区间非法（上下界倒置）时回落为下界，绝不返回负时长。
+func keepaliveAccountGap() time.Duration {
+	if keepaliveAccountGapMax <= keepaliveAccountGapMin {
+		return keepaliveAccountGapMin
+	}
+	span := int64(keepaliveAccountGapMax - keepaliveAccountGapMin)
+	return keepaliveAccountGapMin + time.Duration(rand.Int63n(span+1))
+}
+
+// noteRefreshFailure 把一次 refresh 失败按「终态吊销 / 暂时失败」分流。
+//
+// ★ 3.66：这是本次修复的核心。此前所有 ErrSessionDead 一律喂 NoteSessionDead，
+// 于是网络抖动、上游闪断、APISIX 层临时 401 都会累计判死计数 —— 连续 3 次就把
+// 健康账号摘出池子。上游 workbuddy2api-hub 的 _refresh_locked() 分三级：
+//
+//	invalid_grant / revoked → refreshRevoked=True（终态，跳过后续保活）
+//	含 401                  → token_expired=True（需重登）
+//	其它（断网/超时/5xx）    → **什么都不置**，只记诊断
+//
+// 我们照抄第二、三级的边界，但保留「连续计数」这一层缓冲（误判时能自己回来）：
+//
+//	revoked / invalid_grant → NoteSessionDeadReason(原文) 累计，达阈禁用
+//	其余 ErrSessionDead     → 只打 WARN，**不计数**（本次不算它的账）
+//	ErrLocalFault           → 只打 WARN（本地磁盘问题，不是账号的问题）
+//	其它（网络/传输）        → 只打 WARN
+//
+// 返回 true 表示本次调用让账号达到阈值并被禁用（供调用方决定要不要额外记日志）。
+func (s *Scheduler) noteRefreshFailure(task string, st pool.Status, err error) bool {
+	label := logfmt.Label(st.UID, st.Nickname)
+	if upstream.IsRefreshRevoked(err) {
+		// 终态：上游明确撤销了整条 RT 链，只有人工重登能恢复。
+		// reason 带上游原文，面板据此能一眼分清「被吊销」与「自然过期」。
+		reason := upstream.RefreshFailReason(err)
+		if s.cfg.Pool.NoteSessionDeadReason(st.UID, reason) {
+			log.Printf("WARN: %s %s: 连续 %d 次 refresh 被上游吊销 — 禁用（reason=%s）",
+				task, label, pool.SessionDeadThreshold(), reason)
+			return true
+		}
+		log.Printf("WARN: %s %s: refresh token 已被上游吊销（终态，需重新登录）: %v",
+			task, label, err)
+		return false
+	}
+	// 暂时失败：不计判死计数。区分「本地故障」只为日志可读性，
+	// 两者对账号的处置相同（都不罚）。
+	var ue *upstream.Error
+	switch {
+	case errors.As(err, &ue) && ue.Kind == upstream.ErrLocalFault:
+		log.Printf("WARN: %s %s: refresh 成功但落盘失败（本地故障，不罚号，继续用内存 token）: %v",
+			task, label, err)
+	default:
+		log.Printf("WARN: %s %s: refresh 暂时失败（不累计判死计数）: %v", task, label, err)
+	}
+	return false
+}
+
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	// first 标记是否还没发过请求：只在**第二个账号起**才等待，
+	// 避免整轮的第一个账号白白多花 1.5–3s。
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		// ★ 3.05：disabled 号**不再跳过**，但要限频。
 		//
@@ -1334,14 +1607,20 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if !a.IsWorkBuddyRealm() {
 			continue
 		}
+		// ★ 3.66：账号间随机抖动 —— 掐掉「同一秒内连续刷十几个账号」这个形态。
+		//
+		// 放在 RefreshToken 之前而不是之后：第一个账号不该白等；之后每个账号
+		// 都先等一段再打上游。最坏情况（本轮全员失败）也只多花几秒。
+		if !first {
+			time.Sleep(keepaliveAccountGap())
+		}
+		first = false
+
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-				}
-			}
+			// ★ 3.66：失败分级。只有「上游明确吊销」才累计判死计数；
+			// 网络抖动 / 上游闪断 / HTML 401 / 5xx 一律不记 —— 否则一次抖动
+			// 连续 3 次就能把健康账号摘出池子（上游 #92/#94 的同型事故）。
+			s.noteRefreshFailure("keepalive", st, err)
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计

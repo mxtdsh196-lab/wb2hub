@@ -26,6 +26,7 @@ import (
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/monkeycode"
+	"workbuddy2api/internal/session"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -103,6 +104,24 @@ func mcCatalog(ctx context.Context, cred monkeycode.Credential) (map[string]monk
 	return byName, img, nil
 }
 
+// mcCatalogCachedOnly 只读缓存，不发任何上游请求（3.72）。
+//
+// 用途：mcCatalog 失败时的 stale-while-error 兜底 —— 网络抖一下不该让整域
+// 从模型广场消失 5 分钟。mcCatalog 只在**成功**时写缓存，所以缓存里永远是
+// 最后一次成功的目录，正好拿来兜底。
+//
+// 第三个返回值 ok=false 表示「缓存里也没有」，调用方应如实返回空。
+func mcCatalogCachedOnly(cred monkeycode.Credential) (map[string]monkeycode.Model, string, bool) {
+	key := cred.BaseOrDefault() + "|" + cred.UID
+	mcModels.mu.Lock()
+	defer mcModels.mu.Unlock()
+	e := mcModels.byKey[key]
+	if e == nil || len(e.byName) == 0 {
+		return nil, "", false
+	}
+	return e.byName, e.imageID, true
+}
+
 // mcErrToUpstream把 monkeycode.ErrKind映射到主网关分类。
 //
 //	ErrNoCredit → ErrBadParams余额不足：换号有用（别的号还有积分），但不罚当前号
@@ -154,16 +173,16 @@ func (h *Handler) monkeycodeChat(ctx context.Context, w http.ResponseWriter,
 		prompt = mcToolsSystemPrompt(tools) + "\n\n" + prompt
 	}
 	byName, img, err := mcCatalog(ctx, cred)
-		// ★ 会话失效 → 自动重登换新 cookie 后**重试一次**（目录接口要带 Cookie）。
-		//   只在没向客户端写过任何字节时才会走到这里（本函数前半段没写过），
-		//   所以不存在“两段拼接”的风险。
-		if monkeycode.IsSessionDead(err) {
-			if next := h.mcTryRelogin(ctx, acct, cred); next != nil {
-				cred = *next
-				byName, img, err = mcCatalog(ctx, cred)
-			}
+	// ★ 会话失效 → 自动重登换新 cookie 后**重试一次**（目录接口要带 Cookie）。
+	//   只在没向客户端写过任何字节时才会走到这里（本函数前半段没写过），
+	//   所以不存在“两段拼接”的风险。
+	if monkeycode.IsSessionDead(err) {
+		if next := h.mcTryRelogin(ctx, acct, cred); next != nil {
+			cred = *next
+			byName, img, err = mcCatalog(ctx, cred)
 		}
-		if err != nil {
+	}
+	if err != nil {
 		return &upstream.Error{Kind: mcErrToUpstream(errKindOf(err)), Status: http.StatusBadGateway, Msg: "monkeycode catalog: " + err.Error()}
 	}
 	m, found := byName[model]
@@ -175,23 +194,65 @@ func (h *Handler) monkeycodeChat(ctx context.Context, w http.ResponseWriter,
 	}
 	var toolBuf strings.Builder
 	sink := newMinimaxSink(w, model, stream)
-	res, cerr := mcClient.Chat(ctx, cred, m.ID, img, prompt,
-		func(txt string) {
-			if bufferTools {
-				toolBuf.WriteString(txt)
-				return
-			}
-			if sink.err == nil {
-				sink.err = sink.emitDelta(txt)
-			}
-		},
-		// 思考链回调（3.45）：上游把推理单独作为 agent_thought_chunk 推下来。
-		// 之前只取正文，推理被整个丢掉；现在透成 reasoning_content（Operit 认这个字段）。
-		func(th string) {
-			if sink.err == nil {
-				sink.err = sink.emitReasoningDelta(th)
-			}
-		})
+
+	onText := func(txt string) {
+		if bufferTools {
+			toolBuf.WriteString(txt)
+			return
+		}
+		if sink.err == nil {
+			sink.err = sink.emitDelta(txt)
+		}
+	}
+	// 思考链回调（3.45）：上游把推理单独作为 agent_thought_chunk 推下来。
+	// 之前只取正文，推理被整个丢掉；现在透成 reasoning_content（Operit 认这个字段）。
+	onThought := func(th string) {
+		if sink.err == nil {
+			sink.err = sink.emitReasoningDelta(th)
+		}
+	}
+
+	// 3.70：优先复用已有 task，省掉建任务 + 沙箱冷启动。
+	//
+	// 实测（2026-12-11）建任务这一段占 TTFB 的 99.6%：回 "OK" 也要 45s，
+	// 而首帧一到正文瞬间结束。NewRound 在同一 task 上开新一轮，
+	// 上游保留上下文（注释实测第二轮 used 只 +12 token）。
+	//
+	// key 用对话级标识，**不是消息级**：
+	//   conversation_id（客户端给的）优先，否则 StickyFallbackKey ——
+	//   后者哈希的是**首条** user 消息（firstUserText 注释明确「同会话恒同键」），
+	//   所以多轮对话里 key 不会随每轮新消息漂移。
+	//   用「最后一条消息」当 key 是最容易犯的错：那样永远命中不了。
+	taskKey := session.ResolveConversationID(body)
+	if taskKey == "" {
+		taskKey = session.StickyFallbackKey(body)
+	}
+
+	var res *monkeycode.StreamResult
+	var cerr error
+	if tid := mcTaskCache.get(taskKey, m.ID, acct.UID); tid != "" {
+		res, cerr = mcClient.NewRound(ctx, cred, tid, prompt, onText, onThought)
+		if cerr != nil {
+			// ★ 复用失败必须**静默回退新建**，绝不能把错误抛给用户：
+			// task 可能已被上游回收（TTL 只是我们的乐观假设），也可能上一轮的
+			// 流没正常结束。清掉映射，本次重建。
+			mcTaskCache.del(taskKey)
+			log.Printf("[monkeycode] NewRound failed, falling back to new task acct=%s task=%s: %v",
+				shortUID(acct.UID), tid, cerr)
+			res, cerr = nil, nil
+		} else {
+			log.Printf("[monkeycode] reused task acct=%s task=%s（省掉冷启动）",
+				shortUID(acct.UID), tid)
+		}
+	}
+	if res == nil && cerr == nil {
+		res, cerr = mcClient.Chat(ctx, cred, m.ID, img, prompt, onText, onThought)
+		if cerr == nil && res != nil && res.TaskID != "" {
+			// 建任务成功：记下来供后续轮次复用。
+			mcTaskCache.put(taskKey, res.TaskID, m.ID, acct.UID)
+		}
+	}
+
 	if cerr != nil {
 		if sink.wroteHead {
 			// 已经给客户端写过字节：换号只会产生第二段拼接输出，就地收尾。
@@ -262,12 +323,27 @@ func (h *Handler) mcModelEntries(ctx context.Context, a *auth.Auth) []map[string
 	}
 	cred, ok := monkeycode.ParseCredential(a.MonkeycodeRaw())
 	if !ok {
+		// ★ 静默失败必须留痕（3.65）：凭据段缺失/格式错会让模型广场整域消失，
+		//   而旧代码在这里一声不响地返回 nil，排查时只能看到"模型没了"。
+		log.Printf("WARN: [models] monkeycode 凭据段解析失败（realm=%s uid=%s rawLen=%d）",
+			a.Realm(), a.UID, len(a.MonkeycodeRaw()))
 		return nil
 	}
-	byName, _, err := mcCatalog(ctx, cred)
+	byName, img, err := mcCatalog(ctx, cred)
 	if err != nil {
-		return nil
+		log.Printf("WARN: [models] monkeycode 目录拉取失败（realm=%s uid=%s）: %v",
+			a.Realm(), a.UID, err)
+		// ★ 3.72：mcCatalog 失败时缓存里**还有上一次成功的目录**（它只在成功时
+		// 写 byKey），但这里直接 return nil 等于把它扔了。改成读一次缓存兜底：
+		// 网络抖一下不该让整域消失 5 分钟。
+		if cached, img2, ok2 := mcCatalogCachedOnly(cred); ok2 && len(cached) > 0 {
+			log.Printf("[models] monkeycode 用旧缓存兜底（realm=%s，%d 个模型）", a.Realm(), len(cached))
+			byName, img = cached, img2
+		} else {
+			return nil
+		}
 	}
+	_ = img // 模型列表不需要 imageID；保留变量是为了兜底分支能赋值
 	// ★★3.45 修（真 bug）：前缀必须取**账号自己的域**。原来写死 "monkeycode:"，
 	// 拆域后国际站的条目也挂国内前缀，结果是：
 	//   ① /v1/models 里一条 monkeycode-intl: 都没有（模型广场看不到国际版模型）；

@@ -774,10 +774,14 @@ func TestCooldownSoftCappedBySoftRateMax(t *testing.T) {
 }
 
 func TestCooldownSoftDefaultCapWhenUnset(t *testing.T) {
-	// 未注入 softRateMax → 按 2h 封顶（避免裸用池时退避无上限）。
+	// 未注入 softRateMax → 按 24h 封顶（避免裸用池时退避无上限）。
+	//
+	// ★3.78：封顶从 2h 改为 24h（上游确实存在 24h 量级的冷却窗口）。
+	// 序列仍是指数翻倍，只是不再在 7200 处停住：
+	//   600 → 1200 → 2400 → 4800 → 9600 → 19200 → 38400 → 76800 → 86400(封顶)
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
-	for i, want := range []int64{600, 1200, 2400, 4800, 7200} {
+	for i, want := range []int64{600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400} {
 		p.forceSoftExpired("u1")
 		p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 		wantCoolSec(t, p, "u1", want, 3)
@@ -797,7 +801,7 @@ func TestSetSoftRateMaxIgnoresNonPositive(t *testing.T) {
 		p.forceSoftExpired("u1")
 		p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
 	}
-	wantCoolSec(t, p, "u1", 7200, 3) // 仍是 2h 封顶（第 6 步 19200s → 7200s）
+	wantCoolSec(t, p, "u1", 19200, 3) // 仍是 24h 封顶（第 6 步 19200s 未到帽）
 }
 
 func TestCooldownSoftStreakResetBySuccess(t *testing.T) {

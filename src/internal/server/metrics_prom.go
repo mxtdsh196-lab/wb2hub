@@ -27,14 +27,26 @@ import (
 	"workbuddy2api/internal/taskledger"
 )
 
-// promRealms 导出顺序固定为 cn → global → all（label, realm 谓词）。
+// promRealms 导出顺序固定（label, realm 谓词）。
 // 顺序写死而非遍历 map：map 迭代序随机会让两次抓取输出不同，破坏"稳定输出"。
+//
+// ★ 必须覆盖 auth.realmLocked() 的**全部**返回值，否则那些域的账号在
+// wb2api_pool_accounts / realm health 系列里根本没有序列，面板上看就是"没这个域"。
+// 原来只有 cn/global/all，导致 qoder / trae / codearts / minimax / monkeycode
+// 五个域（以及 qoder 的国际版分叉 qoder-intl）全部漏报。
+// 新增域时**同步改这里** —— 这与 promTaskKinds 是同一类维护义务。
 var promRealms = []struct {
 	label string
 	realm string
 }{
 	{"cn", "cn"},
 	{"global", "global"},
+	{"qoder", "qoder"},
+	{"qoder-intl", "qoder-intl"},
+	{"trae", "trae"},
+	{"codearts", "codearts"},
+	{"minimax", "minimax"},
+	{"monkeycode", "monkeycode"},
 	{"all", ""},
 }
 

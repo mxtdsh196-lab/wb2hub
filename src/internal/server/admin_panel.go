@@ -38,6 +38,46 @@ func (h *Handler) uptimeSec() int64 {
 	return int64(d.Seconds())
 }
 
+// allRealmNames 所有内置域的 **单一真源**（3.78）。
+//
+// ── 为什么必须只有这一处 ────────────────────────────────────────────
+//
+// 「加一个新域」要同步改的地方曾经有四份硬编码清单，结果每次都漏一处：
+//
+//	· 2.41：realmTotals / realm_servable 漏 trae/qoder → 面板两盏灯恒 0
+//	· 3.75：realmTotals 漏 openai-compat → 用户配好的新渠道不显示
+//	· 3.77：/healthz 那份漏 xiaohuanxiong/lobsterai → 面板顶部看不到新域
+//
+// 三次都是同一个缺陷形态：**域清单被复制到多处，改一处忘另一处**。
+// 现在统一从这里取，加域只改这一个 slice。
+//
+// 顺序即面板展示顺序：先核心域（cn/global），再按引入时间排。
+// 改顺序不影响功能，但会让面板卡片跳位，非必要不动。
+func allRealmNames() []string {
+	return []string{
+		"cn", "global", "codearts", "trae", "qoder", "qoder-intl",
+		"minimax", "monkeycode", "monkeycode-intl",
+		"xiaohuanxiong", "lobsterai",
+	}
+}
+
+// realmServableMap 各域可服务性（/healthz 与 /admin/overview 共用）。
+func (h *Handler) realmServableMap() map[string]bool {
+	out := make(map[string]bool, len(allRealmNames())+2)
+	for _, r := range allRealmNames() {
+		out[r] = h.cfg.Pool.ServableForRealm(r)
+	}
+	// openai-compat 实例是配置里动态的（3.76）：与 realmTotals 同一理由必须补上，
+	// 否则用户自配渠道的灯永远读不到 servable、恒判不可服务。
+	for _, in := range h.cfg.OpenAICompat {
+		if _, ok := out[in.Name]; ok {
+			continue // 防御：撞名时不覆盖内置域
+		}
+		out[in.Name] = h.cfg.Pool.ServableForRealm(in.Name)
+	}
+	return out
+}
+
 // realmTotals 各 realm 的分组计数（面板首页的域分布卡片）。
 //
 // 五个域固定全列（cn/global/codearts/trae/qoder）：即使某域 0 账号也输出零值行，
@@ -47,9 +87,26 @@ func (h *Handler) realmTotals() map[string]map[string]int {
 	// 读每个域的 healthy 数。此前只列 cn/global/codearts，**漏了 trae 与 qoder** ——
 	// 于是即便池里真有 trae/qoder 账号，面板那两盏灯也恒显示 0，用户以为"没配上"。
 	// （CodeArts 是被 2.31 之前的某次改动补进去的；trae/qoder 加域时漏了这一处。）
-	out := make(map[string]map[string]int, 10)
-	for _, realm := range []string{"cn", "global", "codearts", "trae", "qoder", "qoder-intl", "minimax", "monkeycode", "monkeycode-intl"} {
+out := make(map[string]map[string]int,10)
+	// ★3.78：域清单统一取自 allRealmNames()，不再就地硬编码。
+	for _, realm := range allRealmNames() {
 		out[realm] = countsMapFrom(h.cfg.Pool.CountsDetailedForRealm(realm))
+	}
+	// ★3.76：openai-compat实例是**配置里动态的**（lobsterai / tokenrouter /任意），
+	//加不进上面的硬编码列表 ——必须在这里遍历配置补上。
+	//
+	//为什么必须补：不补的话，即使用户配好了实例、导入了账号、模型广场也能看到
+	//前缀，面板「上游域」卡片**依然不显示这个域**，用户会以为没配上。
+	//这与2.41修的「trae/qoder漏列导致两盏灯恒0」是同一个缺陷形态
+	// （见上方注释），只是这次来源于动态配置而不是新增内置域。
+	//
+	//用 add而不是直接赋值：配置里若与内置域名撞名，启动校验已经会
+	// log.Fatalf（见 ValidateOpenAICompat），走到这里不会重复。
+	for _, in := range h.cfg.OpenAICompat {
+		if _, ok := out[in.Name]; ok {
+			continue //防御：撞名时不覆盖内置域的统计
+		}
+		out[in.Name] = countsMapFrom(h.cfg.Pool.CountsDetailedForRealm(in.Name))
 	}
 	return out
 }
@@ -75,17 +132,7 @@ func (h *Handler) adminOverview(w http.ResponseWriter, r *http.Request) {
 		// realm_servable 与 /healthz 同口径（域可服务性），面板首页据此给域状态灯。
 		// ★ 同 realmTotals：必须列全五个域（2.41 修）—— 漏 trae/qoder 会让面板那两盏
 		// 灯读不到 servable、恒判 false（显示"不可服务"）。
-		"realm_servable": map[string]bool{
-			"cn":              h.cfg.Pool.ServableForRealm("cn"),
-			"global":          h.cfg.Pool.ServableForRealm("global"),
-			"codearts":        h.cfg.Pool.ServableForRealm("codearts"),
-			"trae":            h.cfg.Pool.ServableForRealm("trae"),
-			"qoder":           h.cfg.Pool.ServableForRealm("qoder"),
-			"qoder-intl":      h.cfg.Pool.ServableForRealm("qoder-intl"),
-			"minimax":         h.cfg.Pool.ServableForRealm("minimax"),
-			"monkeycode":      h.cfg.Pool.ServableForRealm("monkeycode"),
-			"monkeycode-intl": h.cfg.Pool.ServableForRealm("monkeycode-intl"),
-		},
+		"realm_servable":        h.realmServableMap(),
 		"accounts": h.cfg.Pool.List(),
 	})
 }

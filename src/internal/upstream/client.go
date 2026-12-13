@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -148,6 +149,98 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
 }
 
+// IsRefreshRevoked 报告一次 refresh 失败是否是上游明确的「终态吊销」。
+//
+// ★ 3.66：把 12153 拆成「可救」和「只能重登」两类。实测上游两种 12153：
+//
+//	{"code":12153,"msg":"12153:refresh token is invalid"}
+//	    ↑ token 自己过期（自然到期，renewable 与否取决于 RT 是否还能用）
+//	{"code":12153,"msg":"12153:refresh token failed:idsvc token: invalid_grant:
+//	 refresh token revoked (http 401)"}
+//	    ↑ 服务端主动撤销整条会话链（复用检测 / logout / 上游批量撤销）
+//
+// 只有第二种（revoked / invalid_grant）是终态：RT 链已被上游作废，任何重试都
+// 不会成功，只能人工重新登录。
+//
+// 其余形态（网络抖动 / 上游闪断 / HTML 401 / 5xx / 超时 / 代理挂掉）一律是
+// **暂时失败**，绝不能喂判死计数 —— 否则一次抖动就能把健康账号连续 3 次判死。
+// 这是上游 workbuddy2api-hub #92/#94、workbuddy-shift R5-08 记录过的同型事故：
+// 旧实现把「任何非 0 code」都当终态，一次网络抖动就把可用账号永久标红。
+//
+// 判定只看 Msg 里的关键词，不依赖 Kind：refresh 失败已被 doJSON 归到
+// ErrSessionDead（body 含 "12153"），但同样归到 ErrSessionDead 的 chat/billing
+// HTML 401 不含这些词，天然不受影响（判据互斥，不会互相覆盖）。
+func IsRefreshRevoked(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	// ① 网关层拒绝（APISIX / openresty 的 HTML 默认页）：请求根本没到业务层，
+	//    token 状态未知 —— 必须当暂时失败。这是本项目 isBareUnauthorized 注释里
+	//    记录过的形态，也是上游 #92 观察 4「失败全是 401 无信封」的那一类。
+	low := strings.ToLower(ue.Msg)
+	if strings.Contains(low, "<html") || strings.Contains(low, "openresty") ||
+		strings.Contains(low, "apisix") {
+		return false
+	}
+	// ② 5xx / 传输层（Status 0）：上游故障或网络问题，与 RT 状态无关。
+	if ue.Status == 0 || ue.Status >= 500 {
+		return false
+	}
+	// ③ 业务层明确答复「RT / session 已不可用」的文案家族。
+	//    这四条都实测过或在上游同源项目里有记录：
+	//      invalid_grant                       ← Keycloak 吊销（我们的两个死号）
+	//      revoked                             ← 同上，措辞变体
+	//      refresh token is invalid            ← RT 自然过期（对照组实测）
+	//      offline user session not found      ← session 被踢（sessionDeadRule 的另一条 marker）
+	return strings.Contains(low, "invalid_grant") ||
+		strings.Contains(low, "revoked") ||
+		strings.Contains(low, "refresh token is invalid") ||
+		strings.Contains(low, "offline user session not found")
+}
+
+// RefreshFailReason 从一次 refresh 失败中提取**可直接展示的**原因短句。
+//
+// ★ 3.66：判死理由此前一律写死成 `12153 session dead`（pool.sessionDeadReason），
+// 而上游其实给得很明确：`invalid_grant: refresh token revoked` /
+// `refresh token is invalid` / HTML 401。面板全显示同一句，运维就分不清
+// 「被上游吊销（人工重登是唯一出路）」与「token 自然过期」，也看不出哪些号
+// 值得放回去复查 —— 这正是这次排查绕远路的原因。
+//
+// 返回值已压成单行、截断到 200 字符，可直接写进 /status 的 disabled_reason。
+// 非 *Error 或空 Msg 回落空串，调用方据此保持旧文案（不改变既有语义）。
+func RefreshFailReason(err error) string {
+	var ue *Error
+	if !errors.As(err, &ue) || strings.TrimSpace(ue.Msg) == "" {
+		return ""
+	}
+	// 优先取信封里的 msg/message：直接回整段 JSON 会把 {"code":12153,"msg":"..."}
+	// 原样塞进面板 reason，运维还得自己剥壳。取不到（HTML / 非 JSON）才回落原文。
+	var probe struct {
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(ue.Msg), &probe); err == nil {
+		if m := strings.TrimSpace(probe.Msg); m != "" {
+			return oneLine(truncate(m, 200))
+		}
+		if m := strings.TrimSpace(probe.Message); m != "" {
+			return oneLine(truncate(m, 200))
+		}
+	}
+	return oneLine(truncate(ue.Msg, 200))
+}
+
+// oneLine 把上游文案压成单行（去换行与多余空白）。
+//
+// reason 字段要求单行：上游的 JSON/HTML body 带换行，直接写进面板会把行高撑开，
+// 也会让 task_ledger 的台账行错位。
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // hardRule 余额不足关键词（大小写不敏感 + 中文原文双通道）。
 var hardRule = errorRule{kind: ErrHardCredit, mode: matchFold, patterns: []string{
 	"insufficient credit", "no credit", "credit exhausted", "credits exhausted", "out of credit",
@@ -274,7 +367,7 @@ var accountFaultRule = errorRule{kind: ErrAccountFault, mode: matchFold, pattern
 //
 // 只在 400/404/413 请求级状态码上判（429+11115 概率极低且属限流语义优先，
 // 5xx 属服务端故障优先）——与 IsModelBlocked 的 400/404 口径同理。误判代价
-//（好 body 被归 prompt_too_long）：不罚号 + 不轮转 + 透传原文，客户端看到
+// （好 body 被归 prompt_too_long）：不罚号 + 不轮转 + 透传原文，客户端看到
 // 上游原文可自行排查，代价可控。
 var promptTooLongRule = errorRule{kind: ErrPromptTooLong, mode: matchFold, patterns: []string{
 	`"code":11115`,
@@ -309,9 +402,21 @@ const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2
 // 错误风暴（429 轰炸）时尤甚。模式串均为纯常量，与 sanitize.go 的包级
 // 预编译先例保持一致。regexp 并发安全（匹配只读），无需额外锁。
 var (
-	reModelRateLimit = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
+	reModelRateLimit  = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
 	reSoftRateResetCN = regexp.MustCompile(softRateResetPatternCN)
 	reSoftRateResetEN = regexp.MustCompile(softRateResetPatternEN)
+
+	// 相对时长形态（3.77）：
+	//
+	//	中文：30 秒后重试 / 请 5 分钟后重试 / 2 小时后重试
+	//	英文：try again in 30s / in 5 minutes / retry after 45 seconds
+	//
+	// 为什么要第二组正则：上游不同网关（WorkBuddy / CodeBuddy / 各家的 WAF）
+	// 对限流时间的措辞不一致，只认绝对时刻会把「等 30 秒」放大成 600s 起点
+	// 指数退避。第二组只匹配「数字 + 单位 + 后重试/in N」这种明确形态，
+	// 不会误吃正文里的普通数字（要求单位词紧跟数字，且要有重试语境）。
+	reRelResetCN = regexp.MustCompile(`(\d+)\s*(秒|分钟|分|小时|时)\s*(?:后|之后)?\s*重试`)
+	reRelResetEN = regexp.MustCompile(`(?:try again|retry|again)\D{0,12}?(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b`)
 )
 
 // softRateTimeLayout 上游重置时间的格式（无时区后缀；时区固定 UTC+8）。
@@ -406,9 +511,17 @@ func IsWafBlocked(status int, body string) bool {
 // （epoch 秒或毫秒，取 now+ 剩余量）。大小写不敏感（http.Header.Get 已归一）。
 var retryAfterHeaderCandidates = []string{"Retry-After", "Retry-After-Ms", "X-Ratelimit-Reset"}
 
-// retryAfterSanity 解析结果的上限（超过视为上游异常值丢弃，回落本地计算），
-// 与 pool 的 softRateMax 默认 2h 同量级（上游不该明示比冷却封顶更长的等待）。
-const retryAfterSanity = 2 * time.Hour
+// retryAfterSanity 解析结果的上限（超过视为上游异常值丢弃，回落本地计算）。
+//
+// ★3.78：2h → 24h。原注释假设「上游不该明示比冷却封顶更长的等待」，但那只是
+// 我们自己的封顶值，不是上游的约束 —— 实测确实存在 24 小时量级的冷却
+// （例如「今日额度已用尽，明日 00:00 重置」这类文案，以及部分域的直接禁用窗口）。
+// 用 2h 上限会让「上游说明天恢复」被截成 2 小时，然后每隔 2 小时去撞一次墙。
+//
+// 仍保留上限（而不是完全不限）：它防的是**抓错数字**——把 token 数、耗时毫秒
+// 当成等待时长时会得到离谱值。24h 足够覆盖真实场景，又不至于把一个健康号
+// 锁一个月。
+const retryAfterSanity = 24 * time.Hour
 
 // ParseRetryAfter 从限流/拦截响应头解析上游明示的等待时长（P1-2）：
 // 依次尝试 Retry-After（整数秒）→ retry-after-ms（整数毫秒）→
@@ -486,21 +599,88 @@ func parseRetryNumber(v, headerName string) (time.Duration, bool) {
 // 是否走模型级豁免、时日对齐到 until 还是 modelCooldowns，由冷却决策侧（pool）按
 // IsModelRateLimit 判定，本函数只负责「把上游明说的恢复时刻抽出来」。没有时间文案
 // 的限流也照常由调用方退回有界退避（绝不臆造时间）。
+//
+// ★3.77 补：绝对时刻之外还支持**相对时长**表达。
+//
+// 物流实测（用户反馈「冷却时间应该用上游实际值」）发现上游有多种措辞，原先只认
+// 「将在 X 重置」与「reset at X」两种，其余形态全部落到有界退避（默认 600s 起
+// 指数翻倍）——于是「上游说等 3 秒」被网关放大成 10 分钟，用户看到的就是
+// "号莫名其妙长时间不可用"。
+//
+// 现在按「先绝对、后相对」的顺序解析：
+//
+//	将在 2026-12-12 18:00:00 重置          绝对（原逻辑）
+//	reset at 2026-12-12 18:00:00           绝对（原逻辑）
+//	请 30 秒后重试 / 30 秒后重试            相对
+//	try again in 30s / in 30 seconds        相对
+//	retry after 45 (秒数，已有 Retry-After 头覆盖)
+//
+// 相对形态换算成「now + 时长」的墙钟返回，语义与绝对形态对齐 ——
+// 调用方（CooldownSoftRate 的 resetAt 参数）不用区分两种来源。
 func ParseRateReset(body string) (time.Time, bool) {
 	m := reSoftRateResetCN.FindStringSubmatch(body)
 	if len(m) < 2 {
 		m = reSoftRateResetEN.FindStringSubmatch(body)
 	}
-	if len(m) < 2 {
-		return time.Time{}, false
+	if len(m) >= 2 {
+		ts := strings.TrimSpace(m[1])
+		ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
+		if t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc); err == nil {
+			return t, true
+		}
 	}
-	ts := strings.TrimSpace(m[1])
-	ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
-	t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
+	// 相对时长兜底
+	if d, ok := parseRelativeReset(body); ok {
+		return time.Now().Add(d), true
 	}
-	return t, true
+	return time.Time{}, false
+}
+
+// parseRelativeReset 解析「X 秒/分钟/小时后重试」这类相对时长。
+//
+// 返回时长；识别不到返回 false。
+//
+// 上限 2h：与 retryAfterSanity 同一口径 —— 超过这个量级的相对表达多半是
+// 抓错了数字（如把 token 数、响应耗时当成等待时长），宁可回落到有界退避，
+// 也不能把一个健康账号莫名冷却两小时以上。
+func parseRelativeReset(body string) (time.Duration, bool) {
+	lower := strings.ToLower(body)
+	// 中文：<数字><单位>后重试 / 请 <数字><单位>后重试
+	if m := reRelResetCN.FindStringSubmatch(body); len(m) >= 3 {
+		if d, ok := unitToDuration(m[2]); ok {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				d *= time.Duration(n)
+				if d > 0 && d <= retryAfterSanity {
+					return d, true
+				}
+			}
+		}
+	}
+	// 英文：try again in Ns / in N seconds / retry after N
+	if m := reRelResetEN.FindStringSubmatch(lower); len(m) >= 3 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			if d, ok := unitToDuration(m[2]); ok {
+				d *= time.Duration(n)
+				if d > 0 && d <= retryAfterSanity {
+					return d, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// unitToDuration 把单位词换算成基础时长（配合数量相乘）。
+func unitToDuration(unit string) (time.Duration, bool) {
+	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "秒", "s", "sec", "secs", "second", "seconds":
+		return time.Second, true
+	case "分", "分钟", "m", "min", "mins", "minute", "minutes":
+		return time.Minute, true
+	case "小时", "时", "h", "hr", "hrs", "hour", "hours":
+		return time.Hour, true
+	}
+	return 0, false
 }
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。
@@ -969,6 +1149,7 @@ const refreshIOTimeout = 30 * time.Second
 // 实测 R-D 响应恒 5184000=60d）。超限视为上游脏数据，不写 ExpiresAt（保留旧值），
 // 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
 const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
+
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 调用方负责 SaveAtomic。
 //

@@ -74,6 +74,377 @@ public final class Changelog {
  private static final List<Version> versions = new ArrayList<>();
 
  static {
+// ══3.86 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.86", "2026-12-13",
+		"小浣熊思考语义转译（对齐 WorkBuddy/Operit口径）；实测出平台限制",
+		list(
+			new Entry("**统一入站思考语义**：Operit/WorkBuddy用 `thinking:{type:\"enabled\"}` + `reasoning_effort`表达思考意图（见 `internal/upstream/thinking.go`）。新增 `internal/xiaohuanxiong/thinking.go`把这套意图转译成小浣熊的字段，用户不用为不同域记两套写法。", "新增"),
+			new Entry("**转译只在「上游已声明」的范围内做**（硬红线）：①只在模型 `can_disable=true`时才改写请求；②档位值**只能**取自该模型的 `display_levels`（level_1/3/5），绝不发明 high/max这类上游没声明的值；③客户端没表态 →一字节不改。", null),
+			new Entry("**踩过的坑写进注释**：向小浣熊发它没声明过的字段会被判「非官方客户端」，返回 `200109`并封号数小时且不可提前恢复（3.84那次事故）。所以转译是映射，不是试探。", null),
+			new Entry("**实测结论（重要）**：小浣熊的思考开关**不通过 API请求参数生效**。对照实验：同样发 `thinking.enabled + reasoning_effort=high`，`sn-minimax-m4`（默认 level_1）返回2帧 `reasoning_content`；`sn-deepseek-v4-1-flash-1017`（默认 off）始终0帧。根因是 catalog里 `raccoon_thinking.managed = true` ——服务端管理的偏好，不是请求级开关。", null),
+			new Entry("**所以对默认关的模型（deepseek-flash / qwen4-max / sensenova-lite），网关不假装能开**：转译照常发（安全、不报错），实际思考仍由上游默认决定。模型列表里 `thinking_default=off`才是给用户看的真相 ——「默认关」不是「不支持」。", null),
+			new Entry("**响应侧无需转译**：小浣熊与 WorkBuddy都用 `reasoning_content`，且网关是原样透传（3.83），Operit能直接显示思考。", null),
+			new Entry("**测试**：`internal/xiaohuanxiong`新增9条转译语义用例，覆盖「未表态不动」「effort→声明档位映射」「can_disable=false一律不动」「不编造 level」「非法 body原样返回」。", "测试")
+		)));
+
+	// ══3.85 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.85", "2026-12-13",
+		"LobsterAI 不再需要电脑：用网易通行证自动换发网页版 session（可无限续期）",
+		list(
+			new Entry("**没有电脑也能接 LobsterAI 了** ——原先只认桌面客户端的 accessToken（存在 `lobsterai.sqlite` 的 `kv.auth_tokens` 里），没电脑就拿不到。现在支持网页版 cookie：`lobsterai_web_session`。实测它能调全部业务接口（`/api/user/profile-summary`、`/api/models/available`、`/api/proxy/v1/chat/completions` 全部 200）。", "新增"),
+			new Entry("**顺带把续期解决了（这才是关键）** ——网页版 session 30 天过期，而 Bearer 的 `/api/auth/refresh` 要 refreshToken（网页版没有）。实测出真正的换发链：①`POST /api/urs/exchange`（带 `NTES_YD_SESS`）拿 DICT_* cookie；②`POST /api/auth/callback`（带全套 cookie，body `{\"source\":\"portal\",\"username\":\"<手机号>\"}`）→ 下发新 `lobsterai_web_session`（Max-Age 2592000）。**只要网易通行证还有效，就能无限续期**，用户只需提供一次。", "新增"),
+			new Entry("**两条弯路记录**：①只带 `NTES_YD_SESS` 调 callback 会回「未获取到有道用户信息」，必须先跑 exchange 让它种下 `DICT_*`——这是「只带」与「带全套」两次对比测出来的；②`/api/auth/login` 是 404，`/api/auth/status` 才是探针。", null),
+			new Entry("**导入端点新增两个入口**：`urs_cookie`（推荐，自动续期）与 `web_cookie`（现成 session，只能用 30 天）。`ensureLobCredential` 会在过期时自动用存的通行证换新，日志会打「网页版 session 已换发」。", "新增"),
+			new Entry("**LobsterAI 的 deepseek-flash 默认开思考**（`thinkingConfig.defaultLevel=\"high\"`，`supportsThinking=true`），而小浣熊的同名模型默认 `off`。同一个模型、两个平台、默认档位相反 —— 之前「小浣熊没有思考」的困惑就来自这里。", null),
+			new Entry("**`client.headers()` 支持 cookie 鉴权**：token 以 `ck:` 开头走 `Cookie` 头，否则走 `Authorization: Bearer`。用显式前缀而不是猜字符串形状，因为 web session 是 base64-ish，可能和 JWT 撞车。", "新增"),
+			new Entry("**实测验证**：`go run ./cmd/lobprobe '<通行证>'` → `OK / session=Hh2zBR...gdro4Q / expires=2027-01-11 / verify=ACTIVE/198****1739`（换出来的新 session 反向调 `auth/status` 确认为 ACTIVE）。", "测试")
+		)));
+
+	// ══3.84 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.84", "2026-12-13",
+		"思考能力可视化：透出默认思考档位；记录一次风控封号事故",
+		list(
+			new Entry("**「小浣熊的 deepseek-flash没有思考」** ——它有，只是**默认关着**。实测 `/llm/v2/model_catalog`：`sn-deepseek-v4-1-flash-1017`的 `raccoon_thinking`是 `supported=true` / `can_disable=true` / **`default_level=\"off\"`**；而 `minimax-m4` / `glm-5-3` / `kimi-k3-1-pro` / `sensenova-6-8-flash`都是 `default_level=\"level_1\"`（默认开）。`qwen4-max` / `sensenova-6-8-flash-lite`也默认关。", null),
+			new Entry("**验证「开着的模型真的会思考」** ——同一账号直打上游，`sn-minimax-m4`返回了 `reasoning_content`（96字），`sn-deepseek-v4-1-flash-1017`是0字。所以上游的思考通道是通的，差别只在默认档位。", null),
+			new Entry("**模型广场透出思考默认档位**：`/v1/models`新增 `thinking_default`（`level_1`/`level_3`/`level_5`/`off`）与 `thinking_can_disable`。静态兜底表也补齐了（原来 `Tools`字段在兜底表里是 false，导致探测失败时「工具」标签消失）。这样「默认关」不会再被误读成「不支持」。", "新增"),
+			new Entry("**⚠️一次风控封号事故（重要教训）** ——为了找出开启思考的请求参数名，我试了十几种猜测（`thinking` / `enable_thinking` / `reasoning_effort` / `raccoon_thinking` / `model_params` / `reasoning`等，含 header形式）。上游返回：`{\"code\":200109,\"message\":\"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复\"}` —— **账号8394965被封禁数小时**。", "修复"),
+			new Entry("**结论：不要在网关层猜/注入思考参数。**未知字段会被判成非官方客户端，代价是封号几小时，比「没有思考」严重得多。需要思考就用默认开的模型（minimax-m4 / glm-5-3 / kimi-k3-1-pro）。`200109`本来就已归到 `KindRateLong`（静默2h），所以网关不会去反复撞墙、把封禁拖长 ——这块既有实现是对的。", null),
+			new Entry("**测试**：`internal/xiaohuanxiong`与 `internal/server`全绿（server用例连跑3轮共129s无失败）。", "测试")
+		)));
+
+	// ══3.83 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.83", "2026-12-12",
+		"修工具调用被网关吃掉（tool_calls 原样透传）；SSE/缓存收敛成单一实现",
+		list(
+			new Entry("**小浣熊选模型后不返回工具调用** —— 上游**支持**，是网关吃的。实测：直接打上游 `/llm/v2/chat/completions` 带 `tools`，模型正确返回 `finish_reason=\"tool_calls\"` + `get_weather(city=\"北京\")`。但经过网关后客户端只看到空 content —— 因为流转写函数 `openAIDeltas` 只挑 `content`/`reasoning_content` 两个字段，把 `tool_calls` 帧整段丢掉了。", "修复"),
+			new Entry("**改成 SSE 原样透传**：这两个域本来就是标准 OpenAI 协议，上游的帧就是客户端要的格式。现在逐行转发每个 `data:` 帧，网关只在旁边「偷看」usage 与 finish_reason 用于记账，不重建、不挑字段。顺带解决「未来上游加新字段被吃掉」这类问题。", "修复"),
+			new Entry("**SSE 解析收敛成单一实现**：此前同一段 bufio.Scanner 逻辑散在三处（xiaohuanxiong.ReadSSE / lobsterai.ReadSSE+readSSEImpl / server.relayRawSSE）。现在统一到 `internal/sserelay`，各域只留类型别名转发。改 buffer 大小、心跳处理、DONE 语义只改一处。", null),
+			new Entry("**积分缓存收敛成泛型底座**：四个域各有一份逐字相同的 `struct{mu, map}` + Store/Load。现在抽成 `pointsCache[T]`，各域保留自己的 entry 结构与 TTL 策略（「过期仍返回旧值」与「过期当无数据」是业务判断，底座不介入）。", null),
+			new Entry("**LobsterAI 余额接口漏写缓存** —— 只调了 `SetCredits`，没调 `lobPointsStore`，导致卡片上 `signin_balance` 恒为空。与小浣熊余额接口是同一处遗漏，一并补上。", "修复"),
+			new Entry("**模型元数据补齐**：模型广场现在透出 `supports_tools`（实测小浣熊工具能穿透，不再让用户以为它像 MiniMax 那样没有工具）、`billing_multiplier` / `billing_effective_multiplier`（实测 MiniMax-M4：标价 1、限时优惠 0.8）、`billing_status` / `billing_note` / `tags`。视觉能力改从 `tags` 里的 `vision` 判定（上游没有独立布尔字段）。", "新增"),
+			new Entry("**关于\"不反复造轮子\"**：这一轮把 SSE 与积分缓存收掉了。`Model` 结构暂时**没有合并** —— 三个域的字段是不同上游的解析产物（monkeycode 有 `AccessLevel`/`InputPrice`，lobsterai 有 `Busy`），强行并集会丢语义；真正需要统一的是**输出层**，而输出层已经通过同名 `supports_tools`/`billing_*` 对齐了。", null),
+			new Entry("**模型广场筛不出小浣熊/LobsterAI** —— `ModelsPage.renderFilters()` 里的域清单是硬编码数组，加域时又漏了。**这是同一份事实的第 9 处副本**（前八处见 internal/realm 注释）。现在补上两个域。", "修复"),
+			new Entry("**「工具」能力筛选永远筛出 0 条** —— 前端读的字段名是 `supports_tool_call`，而后端发的是 `supports_tools`，一个不存在的字段。现在两个名字都认。这个 bug 之前被「工具没返回」掩盖着，看着像“真的没有支持工具的模型”。", "修复"),
+			new Entry("**模型卡片不显示倍率** —— 后端已经发出 `billing_multiplier`(标价) 与 `billing_effective_multiplier`(优惠后)，但 `ModelFmt.rate()` 只认 `credit_rate`/`credits`，于是小浣熊/LobsterAI 的卡片**根本没有倍率行**。现在识别这两个字段，有优惠时显示「×0.8（原价×1·限时优惠）」——只给 0.8 的话用户看不出是“便宜了”。", "修复"),
+			new Entry("**同一处 `supports_tool_call` 错字段有 4 份副本**：筛选判断、卡片标签、详情页「工具调用」行、详情页已显示字段排除表。全部改为两个名字都认。详情页的排除表也补上了 `billing_*` / `tags` / `xhx_source`，避免底部重复吐原始 JSON 键。", "修复"),
+			new Entry("**非流式响应也丢了 tool_calls** —— 流式改成原样透传后，非流式仍走旧聚合路径（只抽文本）。实测 `finish_reason=stop` + 空 content。现在单独收集 tool_calls 帧并合并，且修正了分段合并逻辑（上游只有第一帧带 id/name，后续帧只有 arguments 片段 —— 早先按 id 做 key 会把一次调用拆成两条、arguments 被腰斩）。", "修复"),
+			new Entry("**model_catalog 解析层级错误（静默 0 模型）** —— `c.call` 已经用 `envelope()` 剥掉了外层 `{code,message,data}`，但 `catalogWire` 还多包了一层 `Data`，于是永远解析出 0 个模型、静默退回静态兜底表。日志里只有一句「没解析出任何模型」。现在修正并加了 5 个解析回归测试（含“不许再包一层”的反证用例）。", "修复"),
+			new Entry("**模型探测负缓存卡死新账号** —— 网关启动时池里没账号 → 探测失败（token 为空）→ 记 5 分钟负缓存 → 用户随后导入账号，模型列表仍是静态表，看起来像“新账号没生效”。现在余额读到成功时主动清一次负缓存，探测超时也从 3s 放宽到 8s（冷启动含 TLS 握手）。", "修复"),
+			new Entry("**测试**：30 个包 0 FAIL（新增 xiaohuanxiong 解析测试包）。", "测试")
+		)));
+
+	// ══ 3.82 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.82", "2026-12-12",
+		"修小浣熊余额读不到：owner_id 是数字不是字符串",
+		list(
+			new Entry("**签到成功了，但余额永远是 0** —— 上游 `/points/v1/balance` 的 `owner_id` 字段给的是**数字**（实测 `8394965`），而结构体声明成 `string`，导致整个 Balance 反序列化失败。症状特别迷惑：签到响应里 `ok:true` + `checkin_message:\"签到成功，+300 积分\"`，只有 `balance_error` 里藏着一行 JSON 解析错误，面板上看起来就是「余额 0」。", "修复"),
+			new Entry("**改成 json.Number 容错**：上游哪天把 `owner_id` 改成字符串也照样能读。这类「上游给数字还是字符串」的不确定性在小浣熊的其它接口里也见过（`configRevision` 就是数字/字符串两态），所以后续新增字段一律优先用 `json.Number` 或 `any`，不要直接写 `string`。", null),
+			new Entry("**实测确认的签到语义**：`GET /office/v3/setting_info` 调一次就发放 300 积分，`business_date_timestamp` 是「领取那天的零点」（东八区）。当天重复调不会重复加分，`status` 一直是 `claimed`。所以「签到」= 调这个接口，不需要登录客户端。", null)
+		)));
+
+	// ══ 3.81 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.81", "2026-12-12",
+		"小浣熊/LobsterAI 单号签到 + 余额显示；答疑：签到与余额的口径",
+		list(
+			new Entry("**小浣熊签到不是「每天登录」** —— 是 `GET /office/v3/setting_info` 这个接口的**副作用**：服务端按 `business_date` 幂等发放 300 积分。调一次就是签到，重复调无害（已领时 `daily_point_claim.status` = `claimed`）。不需要打开网页、不需要点任何按钮。", null),
+			new Entry("**余额是积分制，不是次数制**：对话按 token 扣积分。实测当前账号 6289 分，其中 `daily` 289（**会过期**）、`reward` 6000（不易过期）。所以面板把这三档分列显示 —— 只给总额等于藏起「有多少明天就作废」这个信息。", null),
+			new Entry("**单号签到端点没接两个新域** —— `adminAccountCheckin` 里有 6 个域的分支（trae/qoder/minimax/monkeycode/…），但没有 `xiaohuanxiong`/`lobsterai`，于是它们落进「该域不支持单号签到」的拒绝分支。用户点签到只会看到一句拒绝，而账号其实是好的。**这是同一个「加域漏改」错误的第七处**。", "修复"),
+			new Entry("**账号卡片的余额恒显示 0** —— `accountsWithSigninPoints` 按 realm 从缓存补 `signin_balance`，但没有这两个域的分支。现在补上：小浣熊给 `signin_balance` + `signin_daily` + `signin_reward` 三个数，LobsterAI 给 `signin_balance`。", "修复"),
+			new Entry("**新增两个单号签到端点**（`xhxAccountCheckin` / `lobAccountCheckin`），响应字段与 minimax/monkeycode 对齐：`ok` / `claimed_today` / `checkin_message` / `signin_balance`。小浣熊额外给 `daily` / `reward` / `monthly`。", "新增"),
+			new Entry("**缓存口径与既有域一致**：签到动作与余额刷新写缓存，面板读缓存（TTL 30 分钟）。用 `HasBalance` 位区分「从未读到」（显示「—」）与「真的是 0」（额度用完）—— 编一个 0 会被用户读成后者。", null),
+			new Entry("**单号签到不碰首登奖励**：首登是账号生命周期里一次性的，由批量签到负责。单号点一次签到去翻首登状态没有意义，还会多两次上游往返。", null)
+		)));
+
+	// ══ 3.80 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.80", "2026-12-12",
+		"结构性改造：域清单收敛成单一真源 + 守卫测试；修小浣熊 503",
+		list(
+			new Entry("**小浣熊导入成功但一调就 503 `no_healthy_account`** —— 根因是 `resolveModel` 的域白名单漏了 `xiaohuanxiong`/`lobsterai`：`xiaohuanxiong:sn-minimax-m4` 被解析成 `realm=\"cn\"` + `bare=\"xiaohuanxiong:sn-minimax-m4\"`，于是去 CN 池选号，永远选不到。而账号状态看起来完全健康，最难查。", "修复"),
+			new Entry("**这不是单个 bug，是同一个错误第六次发生**：2.41（trae/qoder）、3.75（openai-compat）、3.77（healthz）、3.79（status/qoder 合并）、3.80（resolveModel）。每次都是「域清单被复制到多处，改一处忘另一处」。", null),
+			new Entry("**新建 `internal/realm` 包作唯一真源**（零依赖）：`builtin` 一个 slice 定义所有内置域，`loginSettable` 定义登录白名单（与 builtin 有刻意的差集 —— codearts 不在其中）。`auth` / `server` / `scheduler` 六处全部改为引用它，加域只改这一个 slice。", "新增"),
+			new Entry("**加三重守卫测试，让漏改变成 `go test` 立刻红**：`, realm` 自身形状（无重复/无空/核心域齐全/登录白名单是子集）；`server` 侧每个域都能被 `resolveModel`/`realmTotals`/`realmServableMap` 认到、`/healthz` 与 `/admin/overview` 键集必须一致；`scheduler` 侧每个域都有签到分派。", "测试"),
+			new Entry("**签到分派加运行期兜底**：`CheckinAll` 在进入 WorkBuddy 主链前先问「这个域认识吗」，不认识就 skip + WARN。因为「漏加分派」的后果特别隐蔽 —— 新域账号会带着 refreshToken 落进 WorkBuddy 链、被 401 喂成连败后**慢慢被判死**，而不是报错。", "修复"),
+			new Entry("**`TestWorkbuddyKindOnlyForCnGlobal` 锁住最危险的一条**：只有 cn/global 允许被标成走 WorkBuddy 主链。万一某域被误标，它的凭据会被真的打到 workbuddy 上游。", null),
+			new Entry("**修了一处我自己的测试缺陷**：`TestModelEntriesPrefixConsistent` 原本调 `modelList()`，而那个函数依赖多个包级全局缓存（dynamicModelsCache / minimax / ocModels），全量跑时被其它用例污染 → 单独跑能过、一起跑就崩。改为直接构造 id 样本验纯函数关系。", null)
+		)));
+
+	// ══ 3.79 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.79", "2026-12-12",
+		"修重复显示两张卡；账号页补两个平台药丸",
+		list(
+			new Entry("**顶部出现两份小浣熊 / LobsterAI** —— 一张中文名（「小浣熊」）、一张英文名（「xiaohuanxiong」）。根因是面板的「已知域」集合（`updateDynRealms` 里的 `known`）没同步加这两个域，于是它们既走了固定卡片、又被当成「未知域」补进动态行，**渲染两次**。", "修复"),
+			new Entry("**账号页没有小浣熊 / LobsterAI 筛选药丸** —— 那 7 个药丸同样是硬编码。加了两个固定药丸（不依赖有没有账号，否则导入前看不到入口就无法确认域已接好）。", "修复"),
+			new Entry("**`realm_totals` 的第四份副本**：`/admin/status` 里还有一份手抄的域清单（只有 9 个域）。面板首页读的是它，所以顶部卡片既看不到新域、也可能显示过时数字。现已统一走 `realmTotals()`。", "修复"),
+			new Entry("**`isBuiltinRealm` 漏两个新域** —— 这个函数决定「哪些 realm 是内置域」。漏了会让 `realmLocked` 把 xiaohuanxiong/lobsterai 当成 openai-compat 的动态实例名处理，后果是账号在池里但域归属不稳定。", "修复"),
+			new Entry("**Qoder 卡片显示「无可用」，但实际有国际版账号在跑** —— 卡片只读 `realm=\"qoder\"`，而 Qoder 有**两个区域**（`qoder` / `qoder-intl`）。只有国际版账号时前者恒 false，于是卡片误报「无可用」。而 MonkeyCode 同样是双区域却做了合并，两处口径不一致。现在 Qoder 卡片合并两个区域的 total/healthy/servable 统计。", "修复"),
+			new Entry("**面板侧还有两处硬编码域清单**：`updateDynRealms` 的 `known` 集合（漏了就会重复渲染两张卡，这次就是）与平台药丸列表（漏了用户看不到筛选入口）。这两处仍要手工同步 —— 后续考虑让后端出 `/admin/realms` 接口，面板直接渲染，彻底消除这类漏改。", null),
+			new Entry("**Screenshot 里的另一个现象**：Qoder 显示「无可用」但总览「冷却中 0」——两者不是同一套统计（总览的 `cooling` 是全池聚合，域卡片的 `healthy` 是逐域算的），所以看起来矛盾，实际各有口径。", null)
+		)));
+
+	// ══ 3.78 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.78", "2026-12-12",
+		"修面板顶部看不到新域；冷却上限放宽到 24 小时",
+		list(
+			new Entry("**顶部域卡片看不到小浣熊 / LobsterAI** —— 根因是「域清单」被复制成了**三份**硬编码表：`realmTotals`、`/admin/overview` 的 `realm_servable`、`/healthz` 的 `realm_servable`。3.77 只改了两份，漏了 `/healthz` 那一份，于是面板顶部读不到这两个域。", "修复"),
+			new Entry("**这不是第一次**：2.41 漏过 trae/qoder（两盏灯恒 0）、3.75 漏过 openai-compat（新渠道不显示）、3.77 漏过这次两个域。同一个缺陷形态重复三次。", null),
+			new Entry("**改成单一真源**：新增 `allRealmNames()`，三处全部改为从它取。以后加域只改这一个 slice，不会再漏第四处。openai-compat 的动态实例也统一由 `realmServableMap()` 补齐。", "修复"),
+			new Entry("**冷却上限 2 小时 → 24 小时**：此前 `retryAfterSanity`（上游明示时长的截断帽）和 `defaultSoftRateMax`（指数退避封顶）都是 2h。但上游确实存在 24 小时量级的冷却窗口（如「今日额度用尽，明日 00:00 重置」），2h 帽会把它截断，然后每隔 2 小时去撞一次墙。", "修复"),
+			new Entry("**上限仍保留**：24h 而不是完全不限 —— 它防的是「抓错数字」（把 token 数、耗时毫秒当成等待时长）。24 小时足够覆盖真实场景，又不会把一个健康号锁一个月。", null),
+			new Entry("**指数退避序列也一起放宽**：连续限流时从 600s 起翻倍，原先到 7200s 就停住，现在可以涨到 86400s（24h）才封顶。", null),
+			new Entry("**测试**：更新 3 处把旧值写死的断言（默认封顶序列、`SetSoftRateMax(0)`、相对时长上限用例）；新增「24 小时必须放行」「30 小时必须拒绝」两个边界用例。全量 **28 个包 0 FAIL**。", "测试")
+		)));
+
+	// ══ 3.77 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.77", "2026-12-12",
+		"新增商汤小浣熊 + LobsterAI 两个完整域；冷却时长改用上游实际值",
+		list(
+			new Entry("**新增「商汤小浣熊」域**（xiaohuanxiong.com）：11 个模型（MiniMax-M4 / SenseNova-6.8-Flash / GLM-5.3 / Kimi-K3.1-Pro / Qwen4-Max / DeepSeek-V4.1-Flash 等），标准 OpenAI 协议，**工具调用能穿透**（与 MiniMax 的 agent 黑盒相反）。", "新增"),
+			new Entry("**新增「LobsterAI」域**（有道龙虾）：17 个模型，含 kimi-k3.1-pro / glm-5.3 / qwen3.8-max 等。", "新增"),
+			new Entry("**两个域的能力对齐其它域**：独立凭据段、自动续期、模型探测+缓存+静态兜底、五类错误分级、每日签到、积分余额。小浣熊签到 = 每日 300 积分 + 桌面/移动双首登奖励；LobsterAI 签到 = 三步活动链（slot → context → check_in）。", null),
+			new Entry("**账号导入入口**：账号页「＋ 添加账号」里新增两张平台卡。小浣熊只需贴一个 token（浏览器 Cookie 的 xhx_token）；LobsterAI 贴 token，另可填 4 个续期字段实现自动续期。两者都会**先验证再落盘**，坏号不会进池。", "新增"),
+			new Entry("**冷却时长改用上游实际值**：此前只认「将在 X 重置」与「reset at X」两种绝对时刻，上游其它措辞（如「30 秒后重试」「try again in 45s」）全部落到有界退避（600s 起点、指数翻倍）——「上游说等 30 秒」被放大成十几分钟。现在补了相对时长解析，上限 2 小时防误吃数字。", "修复"),
+			new Entry("**小浣熊的三个坑已内置**：①必须带 X-Client-Platform / X-Client-Version / X-Raccoon-Language 三个头，不带则模型白名单为空（任何模型都报 `param model unsupport`，看起来像名字拼错）；②HTTP 200 不等于成功，要再看业务信封的 code/biz_code；③签到是 GET 的副作用（`/office/v3/setting_info` 按天幂等），不是 POST。", null),
+			new Entry("**LobsterAI 的三个坑已内置**：①UA 必须带动态版本号，固定 UA 会触发 40302 TEMP_RESTRICTED（「勿通过第三方反向代理」）；②必须带两个能力头（缺 kimi-k3-agentic-v1 少一个模型、缺 thinking-level-control-v1 关思考直接 500）；③续期要五个归因字段，缺一个就失败。", null),
+			new Entry("**测试**：新增 4 个预置行为测试 + 9 个相对时长解析用例；修正 5 处「全量模型列表」断言（它们把全局列表当单域列表，新增域必然误报）。全量 **30 个包 0 FAIL**。", "测试")
+		)));
+
+	// ══3.76 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.76", "2026-12-11",
+ "面板能看见 openai-compat域了；预置 LobsterAI",
+ list(
+ new Entry("**用户看到的问题**：面板「上游域」和账号页筛选里都**没有新渠道**。两个原因叠在一起 ——①配置里没有实例（后端根本没这个域）；②面板 UI把9个内置域**写死**了，即使配了也不显示。", "修复"),
+ new Entry("**后端补动态域**：`realmTotals()`原来只列9个硬编码 realm，现在遍历 `openai_compat.instances`补上。不补的话，即使用户配好了实例、导入 Key、模型广场也能用，首页那盏域灯**依然不亮** ——与2.41修的「trae/qoder漏列导致两灯恒0」是同一缺陷形态。", "修复"),
+ new Entry("**面板动态渲染（两处）**：账号页筛选药丸从 `/admin/accounts`返回的 `realm`字段里发现未知域就补一个（用集合去重，不重建整行以免闪动）；首页「上游域」卡片预留一行动态行，按 `realm_totals`里的未知域填，用内容签名去抖避免1.5s一次的重绘闪烁。", "修复"),
+ new Entry("**新增 `Design.REALM_OPENAI_COMPAT()`**：第9个域色（0xFF8E24AA亮紫 /0xFFCE93D8暗紫）。所有 compat实例**共用这一个颜色** ——数量是配置决定的，每实例一色既不可能枚举也没必要区分，用户看标签文字即可。", null),
+ new Entry("**预置 LobsterAI（有道龙虾）**：250积分 +每日100（30天有效），**有 refresh端点**。配置里**没写** `openai_compat`键时会自动装预置（老配置升级后直接能看到这个域）；显式写 `\"instances\": []`则不装 ——用 `nil`与空切片区分「没写」和「写了空」，用户想彻底关掉时不会被粘回来。", "新增"),
+ new Entry("**LobsterAI的三个坑都已预置好**：① UA必须带**动态版本号**（固定 UA会回40302 TEMP_RESTRICTED「勿通过第三方反向代理」），所以配了 `ua_template` +版本接口 +兜底值；②必须带 `X-LobsterAI-Client-Capabilities`（缺 `kimi-k3-agentic-v1`模型列表少一个、缺 `thinking-level-control-v1`关思考直接500）；③ refresh必须回传 `uuid`/`firstKeyfrom`/`latestKeyfrom`（登录时生成），已配 `refresh_extra`，导入时缺字段会明确拒绝。", null),
+ new Entry("**为什么只预置 LobsterAI**：小浣熊（商汤）也有 refresh，但公开实现里只有 chat端点，**没有** models与 refresh端点。编一个 URL进去等于给用户一个看起来配好、实际必失败的域 ——那比不预置更糟。等拿到真实 Key实测出端点再补。", null),
+ new Entry("**4个预置行为测试**：没写键→装预置且自带续期能力、显式空数组→不装、用户自配→不追加、预置自身必须通过 `Validate()`（防「内置配置让网关起不来」）。", "测试")
+ )));
+ versions.add(new Version("3.75", "2026-12-11",
+ "openai-compat续期字段真正落盘；端到端集成测试",
+ list(
+ new Entry("**补上3.73的遗留缺口**：`RefreshExtra`配了但**拿不到值** —— `auth.Auth`没有存放这些字段的地方，等于 LobsterAI那三个必填字段（`uuid`/`firstKeyfrom`/`latestKeyfrom`）无处安放，配了也续期不了。", "修复"),
+ new Entry("**做法：给 auth加 `openaicompat`凭据段**（照 trae/qoder/minimax/monkeycode的既有模式，整段原始 JSON存着，字段语义由 server侧解析）。四处一起改：结构体字段 + `OpenAICompatRaw`/`SetOpenAICompatRaw` + `Parse`两处映射（嵌套形/扁平形）+ `SaveAtomic`写回。", null),
+ new Entry("**漏任一处都等于没存**：不写 `SaveAtomic` →重启后 extra丢 →续期缺字段 →只能重登。这与3.00修的「内存有新 RT、磁盘是旧的」是同一条不变量（凭据段必须成对落盘）。", null),
+ new Entry("**导入时校验必填字段**：配了 `RefreshExtra`的实例，如果导入请求的 `extra`里缺字段 → **拒绝**（400 `missing_extra`），而不是「先收下再说」。理由：缺字段的凭据续期一定失败，收了等于给用户一个「导入成功了但到期就废」的账号。", null),
+ new Entry("**新增5个端到端集成测试**（httptest模拟真实上游，走完整 Handler → Client → HTTP链路）：模型探测带前缀、探测失败回静态表、**对话链路验证「前缀被剥 +鉴权头正确 + tools未丢 +流式透传完整」**、非流式透传、**续期验证「extra从 auth段读出 +请求体带全3个字段 +新 key回写」**。", "测试"),
+ new Entry("**测试里发现的一个真问题**：`ocModelsCache`是包级全局（生产上正确 ——一个进程一份配置），但测试多用例共用实例名会串味。已在测试里显式清缓存 ——顺带把「首次探测」这条路径也覆盖到了。", null)
+ )));
+ versions.add(new Version("3.74", "2026-12-11",
+ "openai-compat 导入端点：贴一把 Key 就能用",
+ list(
+ new Entry("**新端点**：`POST /admin/accounts/import-compat`，请求体 `{instance, api_key, refresh_token?, expires_at?, nickname?, uid?}`。一起补齐了「配置写好后怎么把 Key 放进去」这最后一步 —— 之前只能手工写 auth JSON 文件。", "新增"),
+ new Entry("**为什么不复用通用导入**：`/admin/accounts/import` 的输入是「导出格式回灌」（`auth.accessToken` + `account.uid` + 各域凭据段），而这里的输入是 `{instance, api_key}` —— 形态完全不同。硬塞进那个 600+ 行的文件会让「导入」这条线的语义变模糊。", null),
+ new Entry("**必须校验 instance 已注册**（最重要的一关）：放过它会让账号带着 `realm=lobster` 进池，但 `ocInstanceByName` 返回 nil → **没有任何路由能处理** → 请求永远 503，而账号在面板里看着一切正常。错误信息里会列出「已配置的实例」，用户立刻知道该填什么。", "修复"),
+ new Entry("**uid 留空自动生成**：按 `oc-<实例名>-<key 的 12 位哈希>` 生成。用哈希不用随机值是为了**幂等** —— 用户重复点导入（不确定上次成没成）会覆盖同一条记录，而不是在池里堆出多个同 key 账号互相抢请求。", null),
+ new Entry("**导入时清该域模型缓存**：新号可能指向不同权限的模型，旧缓存来自别的号，留着会让用户看到不属于这个号的模型。", null),
+ new Entry("**没配 `refresh_url` 时明确提示**：「key 过期后需要重新导入」。多数 OpenAI 兼容平台只给长期 Key，用户会默认以为「既然是 key 就不会过期」—— 明确提示能避免「用半年突然不能用，以为是 bug」。", null),
+ new Entry("**8 个测试**：未注册实例被拒且不落盘、空 key 被拒、uid 含路径分隔符被拒（挡目录穿越）、正常导入落盘+进池+realm 正确、重复导入幂等、无 refresh 有提示、短哈希稳定且定长、落盘路径在 auth 目录内。", "测试")
+ )));
+ versions.add(new Version("3.73", "2026-12-11",
+ "通用 OpenAI 兼容上游：填 URL + 导入 Key 就能接任意兼容平台",
+ list(
+ new Entry("**为什么加这个**：项目已有 9 个域都是「一家一写」（2500–4900 行/家），而 LobsterAI、Loomy、TokenRouter、OpenRouter 这些**全是标准 OpenAI 协议**。再写第四家就是纯重复。更关键的是：minimax 域拿不到 `tool_calls`（agent 黑盒），而 OpenAI 兼容上游**天然支持 tools**，这条通道正好补上那个缺口。", "新增"),
+ new Entry("**用法**：config.json 里加 `openai_compat` 段，填 `name`（同时是模型前缀与 realm 名）+ `base_url`（完整 chat/completions 地址）+ 可选 `models_url`/`refresh_url`，然后导入 API Key 即可。不预置任何平台配置 —— 各家风控策略随时变，预置等于把用户往坑里带。", null),
+ new Entry("**对话是纯透传**：只改 `model`（去掉 `前缀:`）与鉴权头，其余原样转发。上游本来就懂 OpenAI 格式，**少一层转换就少一类 bug** —— tools / 多模态 / response_format 这些结构转一次就可能丢字段。测试里专门用 `unknown_future_field` 钉住这条。", null),
+ new Entry("**`RefreshExtra` 配置**：有些平台的续期不是「只带 refresh_token」就够。LobsterAI 必须同时带 `uuid` / `firstKeyfrom` / `latestKeyfrom`（登录时生成，续期原样回传），缺一个就失败 —— 参考实现专门标注为「最容易漏掉的地方」，与本项目踩过的 qoder RT 轮换、minimax device_id 同型。", null),
+ new Entry("**UA 走模板 + 动态版本**：LobsterAI 用固定 UA 会触发 **40302 TEMP_RESTRICTED**（原文写着「勿通过第三方反向代理或插件转接」）。模板里的 `{version}` 从官方版本接口拉，拉不到就用兜底值；**绝不发半成品** `LobsterAI/{version}`（会被判为爬虫）。", null),
+ new Entry("**接入三处必须同时改**（项目历史上踩过两次）：`realmLocked` 加分支 + `SetRealmForCompat` 设定入口 + 启动校验。漏任一处都会让整域静默降级成 cn。这次新增的是独立入口 `SetRealmForCompat` 而**不动** `SetRealmForLogin` 的白名单 —— 后者是登录防线，测试明确锁定「`cn2` 必须被拒」，放开等于给所有登录路径开「随便写 realm」的口子。", null),
+ new Entry("**配置写错启动即退出**：name 含大写、base_url 缺协议、与内置域撞名 → `log.Fatalf` 并打印具体哪个字段错。这些错误在运行时**没有任何信号**，用户只会看到「模型广场里没有我配的前缀」，事后排查成本极高。", null),
+ new Entry("**顺带被项目规则拦了一次**：我一开始写了裸 `http.Client`，被 `TestNoBareHTTPClientInProduction` 直接拦下 —— Android 上裸 client 的根证书池是空的，任何 https 请求都会报 `certificate signed by unknown authority`。改用 `androidtls.NewClient` 才对。", "测试")
+ )));
+ versions.add(new Version("3.72", "2026-12-11",
+ "模型探测失败不再清空缓存，网络抖一下不会整域消失",
+ list(
+ new Entry("**现象**：模型广场又只剩 cn + trae + monkeycode-intl + minimax（66 个），global(33) / qoder(15) / qoder-intl(18) 全没了。而账号面板显示这些域**全部健康**。", "修复"),
+ new Entry("**这次日志直接给了答案**（3.65 加的日志起作用了）：`WARN: [models] global 探测失败: Get \"https://www.workbuddy.ai/v3/config\": EOF`。同批 `models.dev` 和 `monkeycode` 目录也在 `context deadline exceeded` —— 是**整体网络抖动**，不是代码 bug。15 秒后 curl 同一个 URL 就是 200。", null),
+ new Entry("**真 bug 在这里：失败时把缓存清空了**。`global_models.go` 探测失败走 `names = nil; infos = nil`，于是「一次网络抖动」= 「整域消失 5 分钟」（负缓存期）。用户明明网络已恢复，却要等满 5 分钟才能再看到模型。", "修复"),
+ new Entry("**改成 stale-while-error**：探测失败时**保留旧值**，只更新 `lastFail`；负缓存冷却期内也返回旧值而不是空。模型上下线是低频事件，给用户看 5 分钟前的列表完全无害，给空列表却会让人以为账号挂了。", "修复"),
+ new Entry("**qoder 同病同治**：`fetchQoderModelsFor` 在冷却期直接 `return nil`，现在有旧值就返回旧值。", "修复"),
+ new Entry("**monkeycode 加了只读缓存兜底**：`mcCatalog` 失败时读 `mcCatalogCachedOnly()`，用上一次成功的目录顶上（它只在成功时写缓存，正好拿来兜底）。", "修复"),
+ new Entry("**顺带**：`cachedGlobalModels()` 返回前拷贝切片 —— 缓存会被后续探测整体替换，直接把内部切片交给调用方会出现「读到一半变了」。", null)
+ )));
+// ══3.71 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.71", "2026-12-11",
+ "查清 minimax 工具调用的真相：上游根本不外发协议帧",
+ list(
+ new Entry("**决定性实验**：让模型执行工具（glob 找 /tmp 下的 .go 文件），然后检查 `saw_tool_frame` —— 结果是 **False**。模型确实执行了（glob 失败后自己改用 find 兜底），但上游**一个工具协议帧都没发给我们**，只回了 5 个普通文本块。", "调查"),
+ new Entry("**这排除了最后一个假设**：我们原来只解析 3 种 SSE 帧（`agent_message_chunk` / `agent_message` / `usage_update`），其余全部静默丢弃，怀疑工具帧藏在被丢的部分里。现在把 ACP 协议里所有可能承载 tool_call 的键名（`tool_call` / `tool_call_update` / `tool_calls` / `session_update` / `update`）都声明并检测，命中即打日志 —— **一次都没命中**。", null),
+ new Entry("**结论：minimax 是 agent 黑盒**。工具在它自己的容器里执行，结果只以自然语言回给我们。提示词压制、换 agent 角色（5 个角色全试过，全都有沙箱工具）都拿不到 tool_calls。要工具调用只能换协议（官方 API Key 走标准 `/v1/chat/completions`）。", null),
+ new Entry("**保留 `saw_tool_frame` 诊断**：上游如果将来改协议开始外发工具事件，这个布尔值能第一时间发现。", null)
+ )));
+ versions.add(new Version("3.70", "2026-12-11",
+ "长会话 413 不再狂换号；prompt 加长度预算；monkeycode 接 task 复用",
+ list(
+ new Entry("**用户看到的现象**：minimax 长会话 `usage: 41s（首 41s 生成 29ms）`。41 秒几乎全在首帧，正文只用了 29 毫秒 —— 这不是慢，是**失败重试**。同一时刻日志里连刷 14 条 `413 Request Entity Too Large`。", "修复"),
+ new Entry("**根因链**：第 1 轮工具调用返回 100 条 glob 路径 → 全部被拼进第 2 轮 prompt → 超上游 body 上限 → 413 → **而 413 被归进 `ErrClient`，主循环据此换号重试** → 换 14 个号全 413 → 41 秒白等。", "修复"),
+ new Entry("**413 改归 `ErrBadParams`**：请求体太大换号完全无用（同一个 body 打到每个号都 413）。归到「请求的问题」后不罚号、不冷却、不喂连败 —— 否则一次超长请求就能把整个池子打成降权。", "修复"),
+ new Entry("**prompt 加长度预算**：此前 `minimaxPromptFromBody` 把整段历史无上限拼成纯文本。现在单条截断到 8000 字符（**保留头尾** —— 工具结果的结论常在末尾）、总量上限 48000 字符、从**最新往前**收集（近期上下文更重要）。按 rune 而不是 byte 截断，避免把中文劈成半个 UTF-8 序列。", "修复"),
+ new Entry("**消除 `superfluous response.WriteHeader`**：`ensureHead` 会被 `onText` / `onThought` 两个上游回调并发调用，原来的 `if s.wroteHead { return }` 不是原子的。改用 `atomic.CompareAndSwap` 保证只有一个 goroutine 真写头。", "修复"),
+ new Entry("**monkeycode 接上 task 复用**（`NewRound`）：每次对话都要 POST /tasks 建任务，上游据此拉起容器/沙箱、启动 agent、加载工具链 —— 实测回一个 \"OK\" 也要 TTFB 45s（对比 cn:deepseek-v4.1-flash 1.04s，43 倍）。现在按「对话级 key → taskID」复用，TTL 25 分钟（上游 resource.life=1800s 留余量），复用失败**静默回退新建**，绝不把错误抛给用户。key 用 `conversation_id` 或首条 user 消息哈希（`firstUserText` 保证同会话恒同键，不会随每轮新消息漂移）。", "优化"),
+ new Entry("**新增 minimax agent 角色探测**：`GET /admin/debug/minimax/{uid}/say?role=chat&msg=...`，能真正发一条消息看指定 agent 角色会怎么回。加它的原因：截图里模型说「我在沙箱里自己跑了 glob」—— 证实 minimax 是 **agent 架构**（自带文件/命令/网络），靠提示词禁令压不住它的 system prompt，得先摸清有没有「纯对话无工具」的 agent 角色可用。", "调试")
+ )));
+
+ versions.add(new Version("3.69", "2026-12-11",
+ "minimax 域终于能调工具了；用量数据补上",
+ list(
+ new Entry("**根因：minimax 的 `msg_content` 只能带纯文本**。建会话/发消息的 body 里没有 `tools` 字段，OpenAI 的 tools 传上去会被静默丢弃 —— 所以这个域以前等于纯聊天模型，工具能力为零。", "修复"),
+ new Entry("**但模型能力在，实测确认**。一开始测「帮我查北京天气」，模型**自己联网搜了**并返回天气结果，完全没输出我们要的标记（TTFB 45s）。改成在 prompt 里禁止它自己执行后，它原样输出 `<tool_call>{...}</tool_call>`，而且 **TTFB 从 45s 降到 3.6s** —— 因为省掉了整个 agent 工具链启动。", null),
+ new Entry("**做法：prompt 级工具适配**，复用 monkeycode 那套（`parseOpenAITools` / `mcToolsSystemPrompt` / `parseMCToolCalls`），不新写一套 —— 两域共用一份口径，避免漂移。流程：工具清单编译进 prompt → 模型输出标记 → 网关解析成标准 `tool_calls` 帧。", "新增"),
+ new Entry("**为什么不用 base64**：实测证明纯文本 JSON 标记就够，而且可读、省 33% token、出错能容错修复。base64 一个字符错就整段解不出来，没必要。", null),
+ new Entry("**只在带 tools 时注入**：纯聊天不注入，保留 agent 自带的联网/执行能力 —— 那是 minimax 的特色。无条件禁止等于把它降级成普通模型。", null),
+ new Entry("**解析失败不假装成功**：模型没守住格式时，整段当正文返回给用户，绝不编一个 tool_call 出来（客户端会拿假参数去执行工具，比失败更糟）。", null),
+ new Entry("**顺带补上用量数据**：`consumeSSE` 以前只认 `agent_message_chunk`，把上游的 `usage_update` 帧整个丢掉 —— 所以 minimax 域从来没有 usage，网关输出的 SSE 里连一个 usage 字段都没有。现在解析 `used`/`size` 并输出成 OpenAI 标准 `usage` 块（只填 `total_tokens`，不编 prompt/completion 拆分；`size` 用 `minimax_context_size` 透出）。", "优化")
+ )));
+// ══3.68 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.68", "2026-12-11",
+ "minimax 模型名单改成探测+缓存，M4 不再看不见",
+ list(
+ new Entry("**用户发现的问题**：上游 `/config` 早就返回 `MiniMax-M4` 了，我们却只显示 M3.1-Flash 和 M3 —— 静态表漏了新模型，模型广场里根本选不到。", "修复"),
+ new Entry("**为什么原来是静态表**：注释里写了两条理由，其中一条已经失效 —— 「只有 2 个模型，变化频率低」在 M4 上线那天就不成立了；另一条「`/v1/models` 是高频接口不能挂上游往返」仍然成立，但解法不是写死，而是**缓存**。", null),
+ new Entry("**改成与 global 域同一套策略**：成功缓存 1h / 失败负缓存 5min / 失败**保留旧值不清空** / 缓存过期时先返回旧值再后台异步刷新（stale-while-revalidate）。命中缓存零上游往返，首屏不受影响。", "优化"),
+ new Entry("**静态表降级为冷启动兜底**：网关刚起来还没探测过、或池里没有 minimax 账号时，用实测值顶上，模型广场不会是空的。同时把 M4 补进兜底名单。", null),
+ new Entry("**没账号不记负缓存**：池里没有 minimax 号时探测起不来，这不算失败 —— 记了会让「刚导入账号」也要等 5 分钟才能探到。凭据段坏同理。", null),
+ new Entry("**`minimax_source` 字段透出来源**：`probe`（探测）/ `cache`（缓存）/ `static`（兜底），排障时一眼看出这批数据是哪来的。同时把上游声明的 `effort_options` 思考档位一并透出。", "优化"),
+ new Entry("**新增 minimax 上游探测端点（临时）**：`GET /admin/debug/minimax/{uid}/{agents|config|session}`，支持 `?role=chat` 指定 agent 角色。加它的原因是实测发现 `MiniMax-M3.1-Flash` 是个 **agent**（自己会联网搜索并执行），不是裸 LLM —— 要做工具通道得先摸清它有哪些 agent 角色。验证完即删。", "调试")
+ )));
+// ══3.67 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.67", "2026-12-11",
+ "global 域不再漏签；refresh 失败分级；minimax 上游探测",
+ list(
+ new Entry("**global 域每天白漏签 —— 一个门控过期了没人撤**。`CheckinAll` 里写死 `if a.IsGlobal() { skip }`，注释理由是「global 无签到体系/任务中心」。那是当初的事实，但上游后来放开了，门控没跟着撤。手打真实上游验证：`POST www.workbuddy.ai/billing/meter/daily-checkin` → **200，+25 积分**（另外 3 个号回 `10001 今天已签到`）。4 个 global 号天天被跳过。", "修复"),
+ new Entry("**为什么只删 checkin 的门控，保留 travel 的**：两个门控当初一起加的，但现在只有 checkin 这一半过期。猫猫旅行是 CN 专属运营活动，global 确实没有 —— 一起删会让 global 去打不存在的端点、白吃 404 并拉高失败率。", null),
+ new Entry("**顺带修了测试里的一个隐患**：`gating_test.go` 只设了 `BillingBaseCN`，而 global 号走 `globalBillingBase()`。门控解除后这个测试会拿**真凭据打真上游**（测试看着绿，其实在消耗真账号）。已补 `BillingBaseGlobal` 指向 fake。", "测试"),
+ new Entry("**refresh 失败分级**（3.66 的补完）：`IsRefreshRevoked` 判据扩展 —— 除了 `invalid_grant` / `revoked`，还要认 `refresh token is invalid` 与 `offline user session not found`；同时**先排除**网关层拒绝（body 含 `<html>` / `openresty` / `APISIX`）与 5xx / 传输层错误。这四种业务层终态 + 四种暂时失败的边界都写进了 `TestRefreshRevokedClassification`。", "修复"),
+ new Entry("**`RefreshFailReason` 提取上游 msg 字段**：之前直接把整段 `{\"code\":12153,\"msg\":\"...\"}` 塞进面板 reason，运维还得自己剥壳。现在优先取信封里的 `msg`/`message`，取不到才回落原文。", "优化"),
+ new Entry("**新增 minimax 上游探测端点（临时）**：`GET /admin/debug/minimax/{uid}/{agents|config|session}` 返回上游**原始 JSON**，不经过我们的结构体解析。加它的原因：实测发现 `MiniMax-M3.1-Flash` 是个 **agent**（自己会联网搜索并执行），不是裸 LLM —— 要在它之上做工具通道，得先知道有哪些能力开关，而答案很可能在 `Agent`/`ModelConfig` 结构体丢掉的字段里。验证完即删。", "调试")
+ )));
+// ══3.66 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.66", "2026-12-11",
+ "refresh 失败分成「被吊销」和「只是抖动」，保活不再秒杀账号",
+ list(
+ new Entry("**根因：所有 12153 都被当成了同一种死法**。上游其实给两种完全不同的答复 —— `12153:refresh token is invalid`（token 自然过期）与 `12153:...invalid_grant: refresh token revoked (http 401)`（服务端主动撤销**整条会话链**）。旧代码一律写死成 `12153 session dead`，面板上两者长得一模一样，运维分不清哪些号值得放回去复查、哪些只能人工重登。本轮排障就是在这儿绕了远路。", "修复"),
+ new Entry("**更严重的是：网络抖动也会被算进判死计数**。旧逻辑只要 `Kind == ErrSessionDead` 就 `NoteSessionDead` 加一次，而 APISIX 层临时返回的 HTML 401（请求根本没到业务层）、5xx、超时，全都落在这个分支里。连续 3 次就把健康账号摘出池子。上游同源项目 workbuddy2api-hub #92/#94、workbuddy-shift R5-08 都记录过这个坑。", "修复"),
+ new Entry("**新增 `IsRefreshRevoked()` 判据**：先排除网关层拒绝（body 含 `<html>` / `openresty` / `APISIX`）与 5xx、传输层错误，再认业务层的四条文案 —— `invalid_grant`、`revoked`、`refresh token is invalid`、`offline user session not found`。只有命中这两类才累计判死计数，其余一律只打一条 WARN。", "修复"),
+ new Entry("**保活批量刷新加随机抖动**：`RunKeepaliveNow` 之前是零延迟背靠背刷全池，多个账号在**同一秒**内连续 POST 刷新接口（实测 12-08 16:11:22 两个号同一秒刷新）。上游 #92 用数据钉死过这个形态：25 个号里 15 个被停用，失效 100% 集中在保活批次。现在账号之间插 1.5–3.0s 随机间隔，取随机是因为固定间隔本身就是机器特征。", "优化"),
+ new Entry("**判死理由写上游原文**：`disabled_reason` 不再是硬编码常量，而是上游那句原话（并自动剥掉 JSON 外壳取 `msg` 字段）。面板上一眼能看出是「被吊销」还是「session 被踢」。", "优化"),
+ new Entry("**三处刷新失败统一走同一分级入口**：保活、签到前预刷新、面板单号保活，此前各写一份判断（面板那处甚至无条件 `NoteSessionDead`，点一次保活遇到抖动就加一次计数）。现在统一到 `noteRefreshFailure`，单一真源。", "修复"),
+ new Entry("**验证方式**：拿两个已判死账号的 refreshToken 串行单发请求，实测拿到 `invalid_grant: refresh token revoked`；对照组（RT 已过期的老死号）拿到 `refresh token is invalid`。两种报文都写进 `TestRefreshRevokedClassification` 的表格用例。", "测试")
+ )));
+// ══3.65 ════════════════════════════════════════════════════════
+// ══3.65 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.65", "2026-12-11",
+ "模型广场整域消失不再无声",
+ list(
+ new Entry("**现象**：`/v1/models` 从 130 掉到 77，global / monkeycode / monkeycode-intl / qoder-intl 四个域全没了，但账号面板显示这些号**全部健康**，chat 请求打 global 也返回 200 能正常对话。", "修复"),
+ new Entry("**根因：探测失败是静默的**。`FetchGlobalModels` 打企业端点拿到 500 时只记 5 分钟负缓存、**一行日志都不打**，直接 `return nil`。于是「上游挂了」和「本来就没有」在日志里长得一样，整域消失却查不到任何线索。", "修复"),
+ new Entry("**修复**：所有 `return nil` 分支补 WARN 日志。这一版之后 global 自愈（33 个），日志显示 `global models: enterprise endpoint failed (v3/config only): status 500: <html>` —— 失败是真实存在的，只是以前看不见。", "修复")
+ )));
+// ══3.64 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.64", "2026-12-03",
+ "内核开关的显示不再骗人",
+ list(
+ new Entry("**「每次打开都要关一次」的真因：开关显示读错了源**。设置页原来写的是 `kk == null || kk.isEnabled()` —— Java 的 `||` 会短路，网关服务还没就绪时 `kk` 为 null，`isEnabled()` **根本不会被调用**，整个表达式直接为 true，于是开关被画成「启用」。而内核进程其实没跑（实测 17910 端口不通）。用户看到「启用」，以为自己的关闭没保存，实际是**显示错了**。", "修复"),
+ new Entry("**同一个短路还让排查绕了远路**：这一版给 isEnabled 加了日志，但日志一条都没打 —— 正好反证这个方法从没被调用过。以后遇到「加了日志却看不到」，先怀疑「代码根本没走到」。", null),
+ new Entry("**改成直接读存储**：开关是持久化状态，与进程无关。服务未就绪时读 `wb2hub_kernel/enabled`（缺省 true），存储里是 false 就显示「关闭」，不再依赖实例是否存在。", "修复"),
+ new Entry("**另有两处真的在写 true**：点订阅、加订阅时都无条件 `setEnabled(true)`，等于「只要碰过订阅，内核就被重新打开」。已改为「内核关着就只落订阅、不碰开关」—— 订阅只回答用哪条线路，不回答内核要不要开。", "修复"),
+ new Entry("**写盘从 apply() 改成 commit()**：apply 是异步落盘，点完开关立刻杀进程时可能没写进去，重启读回缺省值 true。单键布尔同步写是毫秒级，代价可忽略。", "修复")
+ )));
+
+// ══3.63 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.63", "2026-12-03",
+ "内核开关真正记住选择；外部代理端口可改",
+ list(
+ new Entry("**「每次打开都要关一次内核」的真因：写盘用了 apply()**。`setEnabled` 原来是 `prefs.edit().putBoolean(...).apply()` —— apply 只把改动排进内存队列、由后台线程异步落盘。用户点完开关立刻杀进程/切后台被系统回收时，这次写入**根本没落盘**，重启读到的还是缺省值 true。改成 `commit()` 同步落盘（单键布尔，毫秒级，代价可忽略）。", "修复"),
+ new Entry("**外部代理端口不再写死 7890**。7890 只是 mihomo/Clash 的**默认**混合端口，不是协议规定 —— 用户的 Clash 完全可能开在 7891/7897/1080/2080。原来写死常量的后果是「Clash 明明开着，App 一直说找不到出口」，而错误信息只会说连不上，完全指不到端口这一层。现在设置页有「外部代理端口」可填，存 wb2hub_image/clashPort，缺省仍是 7890（保持既有行为），非法值自动回落。", "新增"),
+ new Entry("**端口改动会同步修正已存的代理地址**：如果当前选的是「外部 Clash」，`proxy` 里存的是旧端口地址，只改端口不改它，上游会继续连老地址。现在改端口时一并改掉并重启图片上游。", "修复"),
+ new Entry("**内核停止要等进程真退出**：`destroy()` 只是发信号、立即返回，紧接着 start() 会撞上旧进程还占着的端口（症状是「新进程起来了但没监听」，Go 侧报 bind: address already in use 却仍打印 listening）。3.56 在图片上游修过同一处，内核这里漏了。用 waitFor(3s) + destroyForcibly 兜底，避免进程卡死时把探针线程一起挂住。", "修复"),
+ new Entry("**加了一行 isEnabled 日志**（仅在值变化时打）：排查「明明关了重启又自己开」时，必须先知道**读到的值是什么** —— 是写入没落盘，还是别处又把它写回 true。不打这一行只能靠猜。", "新增")
+ )));
+
+// ══3.62 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.62", "2026-12-03",
+ "补跑不再每次开机重跑一遍",
+ list(
+ new Entry("**上一版留下的坑**：3.59 的跨天补跑只负责「把昨天漏的那档跑掉」，但**跑完不记槽位**。于是每次启动都会认为「昨天又漏了」，反复补跑同一档、白打一轮上游。实测证据：`last_slots.keepalive` 一直停在 `2026-11-29|22`，而启动日志里已经出现过「补跑：keepalive 昨日 22:00」。", "修复"),
+ new Entry("**为什么不能靠 dispatch 顺手标**：dispatch 里按 `started`（=现在）取 lastDueHour，14:10 启动时 22 点还没到 → 返回 -1 → 不标记。所以补跑结束后显式回填到**昨天那一天**。", "修复"),
+ new Entry("**last_slots 上手就能看出两个 bug**：`checkin: 2026-12-03|0`（标记了但 runs 停在 12-01，即 3.61 修的「跑了没跑完」）与 `keepalive: 2026-11-29|22`（补跑不标记，即本版修的）。这正是把它透出到 /status 的价值 —— 两个历史 bug 都是靠这个字段一眼定位的，不再需要翻日志猜。", "优化")
+ )));
+
+// ══3.61 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.61", "2026-12-03",
+ "修「定时签到跑过但没跑完，当天彻底漏签」",
+ list(
+ new Entry("**真根因：槽位标记在任务之前落盘**。原来 dispatch 的顺序是「先 MarkSlot 落盘 → 再 runTask”。这套在服务器上没问题，在手机上是错的：0 点 timer 一响，MarkSlot 是一笔立刻落盘的小 IO，紧接着的 runTask 要打上游、耗时几十秒；而手机息屏/后台会被系统冻结（本机实测 App Standby bucket=5 NEVER，前台服务也冻）。于是常见序列变成：槽位已标记「跑过」→ 任务冻死没跑完 → 补跑判定认为已签 → **当天永久漏签，而台账看起来一切正常**。", "修复"),
+ new Entry("**实测证据（12-03 00:00 那一档）**：`lastSlot[checkin]` 已经是 `2026-12-03|0`（所以 14:10 启动时补跑不补它），而 `runs.checkin` 仍停在 `2026-12-01|manual`（根本没跑完）。两个字段的分歧就是确诊信号 —— 所以这次顺手把 last_slots 也透出到 /status。", "修复"),
+ new Entry("**改法**：把 MarkSlot 挪到 runTask 与 recordRun **之后**。代价是「跑成功但落盘失败」时会重复补跑一次，但签到类任务本身幂等（already 分支无害），重复一次的损失远小于整天不签。", "修复"),
+ new Entry("**panic 不再静默吞掉整轮**：给 runTask 加 recover，panic 时按失败记账，并且**不标记槽位**（没跑完 ≠ 跑过，必须允许下次补）。原先 panic 会直接崩掉 goroutine，recordRun 与标记全部丢失。", "修复"),
+ new Entry("**/status 新增 last_slots**：每类任务最近一次被标记的槽位。runs 只留最近一轮且会被手动轮覆盖，光看它回答不了「今天这档到底跑过没有」；last_slots 才是补跑判定的真值来源。", "新增"),
+ new Entry("**注释纠偏**：原注释写「必须在 runTask 之前写，否则与 PlanRetry 叠成双重触发」。这个权衡在服务器语境成立，但漏掉了「手机进程会被冻结、任务做不完」这一整类失败 —— 现在把两边的代价都写进注释，避免以后又有人按旧理由改回去。", "优化")
+ )));
+
+// ══3.60 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.60", "2026-12-03",
+ "查清「Qoder 签到活动未开放」：上游真的撤了签到",
+ list(
+ new Entry("**加了一行原始返回日志**（`[qoder] campaigns raw`）。因为 `Active=false` 有两种完全不同的成因：上游真没有 CLAIM_BENEFIT 活动（活动结束），或缺头被降级成空列表/只有 VIEW_DETAILS（我们的 bug）。两者在 CheckinStatus 里长得一模一样，不打原始 body 无法区分。", "新增"),
+ new Entry("**结论：上游真的撤了每日签到**。实测两个域都只剩一个 `actionType: VIEW_DETAILS` 的推广位 ——「Claim 200 Flova Credits in Qoder. Submit your video for a chance to share a prize pool of up to RMB 100,000.」，即发视频赢奖金活动。国内（qoder.com.cn）与国际（qoder.sh）表现一致。代码只认 CLAIM_BENEFIT 是对的，VIEW_DETAILS 是展示位、不可领取。", "优化"),
+ new Entry("**顺带排除了三种误判可能**：① 不是 token 失效——同批 qoder 国内账号当天还在正常对话（last_success=当天）；② 不是缺 Cosy-ClientType——请求已带 10；③ 不是解析漏字段——原始 body 里确实只有那一个活动。", "优化")
+ )));
+
+// ══3.59 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.59", "2026-12-03",
+ "凌晨开机也能补上昨晚的签到",
+ list(
+ new Entry("**跨天补跑**：runCatchUp 原来只算「今天」的槽位。而手机端的真实场景是「21:00 时 App 没开着，次日 01:19 才开机」——此刻今天的槽位（9/21）全都还没到，旧的 `best < 0` 直接 continue，**昨天 21:00 那档永久丢失**。3.35 只修了「同一天内 9 点签过、21 点前关机」这一半。现在会回头看昨天最后一个槽位有没有漏。", "修复"),
+ new Entry("**只补昨天最后一个槽位，不追更早**：签到类任务幂等，但往上追多日只会连打上游（看着像刷量），而补签历史日的收益本来也不存在。首次部署（无任何记录）仍然不补，避免升级后突然冒出一次签到。", "优化"),
+ new Entry("**顺手修了时区折算**：构造槽位时刻用的是 CST，但取年月日用的是 `now` 自己的时区。设备时区不是 UTC+8 时会错位一天（构造出「昨天 21:00+08」却按「今天」比）。现在统一 `now.In(cstZone)`。", "修复"),
+ new Entry("**实测证据**：3.59 装机启动时，日志出现 `[scheduler] 补跑：keepalive 昨日 22:00 槽位错过（进程当时不在线），立即执行` —— 旧代码在这个场景会直接跳过，不会打这行。", "优化")
+ )));
+
+// ══3.58 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.58", "2026-11-29",
+ "生图彻底通了：EOF 真因是用裸 IP 连",
+ list(
+ new Entry("**图片生成 EOF 的真正原因：DNS 解析后被换成了裸 IP**。之前为修 DNS 投毒加了一段 DoH：先查 A 记录，再拿 IP 去 dial。但 Clash 的 TUN 是按域名分流的 —— 一旦改成裸 IP，分流规则匹配不上，流量被判 DIRECT，连出去就是被墙，客户端只看到 EOF。对照实测：curl 访问 chatgpt.com 是 200（它自己按域名拨，TUN 能分流），而本进程用 DoH 换 IP 后连同一个站就是 EOF。现在保留原始 host 交给系统/TUN 处理。实测恢复：20.4 秒出图，2.2MB PNG。", "修复"),
+ new Entry("**同时排除了两个错误假设**（记下来避免重走）：一是 ALPN，chromeTransport 内部用 http2.Transport.NewClientConn，必须协商成 h2，把它改成只给 http/1.1 会让它直接失败；二是 uTLS 指纹，换成标准 crypto/tls 后照样 EOF。真正的判据只能是「同一请求用不同拨号方式对比」。", "修复"),
+ new Entry("**accessToken 可以自动续期**：新增 RefreshBySession()，用登录态 cookie 打官方的 GET /api/auth/session 换新的 accessToken（官方接口，不依赖任何第三方中转）。添加 token 时现在可一并存 session_cookie 与 device_id；生图时取该 token 自己的 cookie/device，不再全局共用一个。", "新增"),
+ new Entry("**token 失效不再空等 5 次冷却**：token_revoked 是服务端主动作废，等再久也不会好。现在遇到它先尝试续期，续不上立刻标成 expired（原来 StatusExpired 只有定义、零处设置，死 token 一直显示 active）。面板上能立刻看出哪个号死了。", "修复"),
+ new Entry("**修掉管理接口恒 401**：上游把 /v1/images/*（校验 api_key）与 /v1/admin/*（校验 app_key）分给两套密钥，而代码只存了一个 APIKey 并同时用于两者。现在拆出 images.app_key（缺省 chatgpt2api），管理接口单独用它。症状很像「网关自己的 key 配错了」，实际是拿错了上游的钥匙。", "修复"),
+ new Entry("**图片生成需要设备能到 chatgpt.com**：内置内核或外部 Clash（TUN 模式）都行，但两者会抢流量，不要同时开。", "优化")
+ )));
+
+// ══3.57 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.57", "2026-11-29",
+ "内核选到坏节点会自己换；探活改「够用就停」省电",
+ list(
+ new Entry("**失败后先换节点，换不到才重拉订阅**：以前只要连续出站失败就直接热重载（拉订阅+解析+重建，1~3 秒）。但实测那次失败只是「选到了唯一挂掉的那个节点」—— 7 个里 6 个能通，改一个 selector 只要几十毫秒。现在分两级：先换节点，换不到才走重载。电量意义：不再为每次网络抖动付一次订阅拉取的代价。", "优化"),
+ new Entry("**自动测速从「全局最快」改成「够用就停」**：旧实现把 7 个节点全探一遍（每个 5 秒上游超时），最坏 80 秒；而这批免费节点延迟差异对聊天/生图根本没区别。现在探到第一个低于 1500ms 的直接返回，其余不碰。", "优化"),
+ new Entry("**探测顺序改成「当前节点 → 手动指定 → 其余」**：当前在用的节点本来就在跑，探它成功等于零成本（不用切换、不用重建连接）。", "优化"),
+ new Entry("**起因**：观察到「内核端口明明在听、出网却一直超时」—— 旧代码把「端口在听」当成「出口可用」，于是永远卡在那个坏节点上。", "修复")
+ )));
+
+// ══3.56 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.56", "2026-11-29",
+ "修图片上游拿不到代理出口：代理变了会自动重启",
+ list(
+ new Entry("**真元凶：proxyUrl() 只在进程 exec 那一刻求值一次**。tick() 原来只判断「进程活着就返回」，不看代理是否变了。App 往往比 Clash 先起来：开机自启时 7890 还没监听，子进程拿到空代理，之后 Clash 起来了也不会重启 —— 这就是两次装机后都查不到 PROXY 环境变量的原因。现在记录启动时实际用上的代理，与当前期望不一致就重启。", "修复"),
+ new Entry("**空串也算未配置**：老的默认值把 proxy 写成空串，与「用户主动选直连」无法区分，于是一路当成已配置直连。现在 null 与空串都按未配置处理，只有非空的显式值才尊重用户选择。", "修复"),
+ new Entry("**探活不再把 401 当「未就绪」**：上游 /v1/models 带 key 才是 200，401 被旧判断归为失败，导致界面永远显示「上游启动中…」，把鉴权问题误报成没起来。现在能回 HTTP 状态就算在监听。", "修复"),
+ new Entry("**停止进程要等它真的退出**：只 destroy() 就返回，紧接着重启会撞上旧进程还没释放的端口，Go 侧报 bind: address already in use 却仍打印 listening（新进程活着但没监听）。", "修复"),
+ new Entry("**修掉打包脚本吞掉编译错误**：javac 的输出接了 grep | head，整条管道的退出码变成 head 的 0，编译失败也看不见；而判断条件「输出目录是否存在」恒为真（该目录在脚本前面就 mkdir 过了）。实测出现过「括号不平衡却返回成功」。", "修复")
+ )));
+
+// ══3.55 ════════════════════════════════════════════════════════
+ versions.add(new Version("3.55", "2026-11-29",
+ "MonkeyCode 自动重登；内核可热重载配置",
+ list(
+ new Entry("**MonkeyCode Cookie 失效自动重登**：用 Cap.js 的 PoW 拿到新会话，实测 1.2 秒换出来（原来只能去浏览器重新抓 Cookie）。算法逐字对齐 @cap.js/server 4.0.5：种子用 challenge 返回的 token（不是自选 salt），校验是 sha256(salt+nonce) 以 target 为前缀。三条纪律：已写头不重试 / 只重试一次 / 没存邮箱密码就不试。", "新增"),
+ new Entry("**内核配置可热重载**：用 PUT /configs?force=true 把 YAML 内联在 payload 里推过去，实测 204，不重启进程、不断端口。这样就绕过了「内核拉不了 HTTPS 订阅」的问题（它是 CGO_ENABLED=0 静态二进制，Android 上没有根证书池，订阅永远拉不到）。", "新增"),
+ new Entry("**出站失败会自动重载**：连续失败 ≥2 次且距上次 >90 秒时触发。90 秒是经验值，更频繁会在「节点真的全挂」时反复拉订阅刷爆上游。", "新增")
+ )));
+
 // ══3.54 ════════════════════════════════════════════════════════
  versions.add(new Version("3.54", "2026-11-29",
  "MonkeyCode 会话过期可自动重新登录（解 Cap.js PoW）",

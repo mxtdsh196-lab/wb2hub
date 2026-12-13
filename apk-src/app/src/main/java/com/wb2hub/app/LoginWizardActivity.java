@@ -214,10 +214,18 @@ public class LoginWizardActivity extends Activity {
         platformRow.addView(platformCard("minimax", "MiniMax",
             "agent.minimax.cn / .io · 设备码授权，每日签到 400 积分", Design.REALM_MINIMAX()));
  platformRow.addView(Ui.gap(this, Design.GAP_SM));
- platformRow.addView(platformCard("monkeycode", "MonkeyCode",
+platformRow.addView(platformCard("monkeycode", "MonkeyCode",
      "monkeycode-ai.com / .net · 粘贴浏览器 Cookie 即可，每日签到 100 积分",
      Design.REALM_MONKEYCODE()));
-    }
+	platformRow.addView(Ui.gap(this, Design.GAP_SM));
+	platformRow.addView(platformCard("xiaohuanxiong", "商汤小浣熊",
+		"xiaohuanxiong.com · 粘贴 token 即可，每日签到 300 积分 + 双首登奖励",
+		Design.REALM_XIAOHUANXIONG()));
+	platformRow.addView(Ui.gap(this, Design.GAP_SM));
+	platformRow.addView(platformCard("lobsterai", "LobsterAI（有道龙虾）",
+		"lobsterai.youdao.com · 粘贴 token，可填续期字段实现自动续期",
+		Design.REALM_LOBSTERAI()));
+	}
 
     private View platformCard(final String key, String name, String desc, int accent) {
         LinearLayout card = Ui.row(this);
@@ -269,7 +277,13 @@ public class LoginWizardActivity extends Activity {
         } else if ("monkeycode".equals(key)) {
          // Cookie 域：没有设备码/回调，直接弹输入框（选站点 + 贴 Cookie）。
          showMonkeycodeImport();
-        } else if ("minimax".equals(key)) {
+		} else if ("xiaohuanxiong".equals(key)) {
+			// 小浣熊：只贴一个 token（网页 Cookie 里的 xhx_token 直接能用）。
+			showXhxImport();
+		} else if ("lobsterai".equals(key)) {
+			// LobsterAI：token 必填，续期字段可选（填了才能自动续期）。
+			showLobImport();
+		} else if ("minimax".equals(key)) {
             // ★ MiniMax 也是双区域（国内站 agent.minimax.cn / 国际站 agent.minimax.io），
             // 两套主机、两套账号体系。理由同 qoder：猜错区域的报错看起来像"账号有问题"，
             // 所以先让用户选，而不是替他猜。
@@ -419,7 +433,12 @@ public class LoginWizardActivity extends Activity {
             case "trae": return "Trae";
             case "qoder": return "Qoder";
             case "minimax": return "MiniMax";
-            default: return platform;
+			// 3.77：两个新域。虽然 default 也会返回键名（xiaohuanxiong /
+			// lobsterai），但显示中文名更清楚。
+			case "xiaohuanxiong": return "商汤小浣熊";
+			case "lobsterai": return "LobsterAI";
+			case "monkeycode": return "MonkeyCode";
+			default: return platform;
         }
     }
 
@@ -435,7 +454,141 @@ public class LoginWizardActivity extends Activity {
      * 为什么还要选站点：.com 与 .net 是**两套独立账号体系**（余额单位、模型清单都不同），
      * Cookie 不能跨站用，选错就 401。
      */
-    private void showMonkeycodeImport() {
+    /**
+	 * showXhxImport 导入商汤小浣熊账号（3.77）。
+	 *
+	 * 这个域**没有** OAuth / 设备码可走：认证就是网页会话里的 JWT。
+	 * 用户从浏览器 F12 → Application → Cookies → xhx_token 复制即可。
+	 *
+	 * 服务端落盘前会先打一次 /auth/v1/user_info 验它，无效直接拒收 ——
+	 * 不会把坏号塞进池子（与 MonkeyCode 导入同一纪律）。
+	 */
+	private void showXhxImport() {
+		LinearLayout box = Ui.column(this);
+		box.setPadding(Ui.dp(this, 20f), Ui.dp(this, 8f), Ui.dp(this, 20f), 0);
+		box.addView(Ui.micro(this, "token（浏览器 F12 → Cookies → xhx_token 的值）"));
+		final EditText token = new EditText(this);
+		token.setHint("eyJhbGciOiJIUzI1NiIs…");
+		token.setTextSize(Design.FS_MICRO);
+		token.setSingleLine(true);
+		box.addView(token, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		box.addView(Ui.gap(this, Design.GAP_SM));
+		box.addView(Ui.micro(this, "可选：refresh_token（留空则用上面这个 token 续期）"));
+		final EditText refresh = new EditText(this);
+		refresh.setHint("留空即可");
+		refresh.setTextSize(Design.FS_MICRO);
+		refresh.setSingleLine(true);
+		box.addView(refresh, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		new android.app.AlertDialog.Builder(this)
+			.setTitle("导入商汤小浣熊")
+			.setView(box)
+			.setPositiveButton("导入", (d, w) -> doXhxImport(
+				token.getText().toString().trim(), refresh.getText().toString().trim()))
+			.setNegativeButton("取消", null)
+			.show();
+	}
+
+	/** doXhxImport 调服务端导入（服务端先验 token 再落盘）。 */
+	private void doXhxImport(final String token, final String refresh) {
+		if (token.isEmpty()) {
+			toast("先贴 token");
+			return;
+		}
+		showFlow();
+		statusView.setText("正在验证 token 并导入…");
+		Bg.run(this, "xhx-import",
+			() -> api.xhxImport(token, refresh),
+			(d, err) -> {
+				if (err != null) {
+					statusView.setText("导入失败：" + com.wb2hub.app.ui.DashboardPage.messageOf(err));
+					return;
+				}
+				String nick = Json.str(d, "nickname", "");
+				boolean sessionOk = Json.bool(d, "session_ok", false);
+				statusView.setText("已导入：" + nick + "（" + Json.str(d, "realm", "") + "）"
+					+ (sessionOk ? " · 会话已换" : ""));
+				toast("导入成功");
+			});
+	}
+
+	/**
+	 * showLobImport 导入有道龙虾（LobsterAI）账号（3.77）。
+	 *
+	 * ★与其它域最大的不同：它有**五个续期归因字段**。
+	 * 只贴 token 也能用，但到期后必须重新导入（不能自动续期）。
+	 * 想自动续期，得从官方客户端配置里把 uuid / firstKeyfrom / latestKeyfrom
+	 * 一起抄出来 —— 这三个是客户端生成的指纹，服务端据此判断"同一个安装"。
+	 */
+	private void showLobImport() {
+		LinearLayout box = Ui.column(this);
+		box.setPadding(Ui.dp(this, 20f), Ui.dp(this, 8f), Ui.dp(this, 20f), 0);
+		box.addView(Ui.micro(this, "token（必填）"));
+		final EditText token = new EditText(this);
+		token.setHint("eyJhbGciOiJIUzI1NiIs…");
+		token.setTextSize(Design.FS_MICRO);
+		token.setSingleLine(true);
+		box.addView(token, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		box.addView(Ui.gap(this, Design.GAP_SM));
+		box.addView(Ui.micro(this, "refresh_token（可选，自动续期用）"));
+		final EditText refresh = new EditText(this);
+		refresh.setTextSize(Design.FS_MICRO);
+		refresh.setSingleLine(true);
+		box.addView(refresh, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		box.addView(Ui.gap(this, Design.GAP_SM));
+		box.addView(Ui.micro(this, "uuid（可选，客户端配置里的 install id）"));
+		final EditText uuid = new EditText(this);
+		uuid.setTextSize(Design.FS_MICRO);
+		uuid.setSingleLine(true);
+		box.addView(uuid, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		box.addView(Ui.gap(this, Design.GAP_SM));
+		box.addView(Ui.micro(this, "firstKeyfrom（可选）"));
+		final EditText first = new EditText(this);
+		first.setTextSize(Design.FS_MICRO);
+		first.setSingleLine(true);
+		box.addView(first, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		box.addView(Ui.gap(this, Design.GAP_SM));
+		box.addView(Ui.micro(this, "latestKeyfrom（可选）"));
+		final EditText latest = new EditText(this);
+		latest.setTextSize(Design.FS_MICRO);
+		latest.setSingleLine(true);
+		box.addView(latest, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46f)));
+		new android.app.AlertDialog.Builder(this)
+			.setTitle("导入 LobsterAI")
+			.setView(box)
+			.setPositiveButton("导入", (d, w) -> doLobImport(
+				token.getText().toString().trim(), refresh.getText().toString().trim(),
+				uuid.getText().toString().trim(), first.getText().toString().trim(),
+				latest.getText().toString().trim()))
+			.setNegativeButton("取消", null)
+			.show();
+	}
+
+	/** doLobImport 调服务端导入（服务端先拉模型目录验 token 再落盘）。 */
+	private void doLobImport(final String token, final String refresh,
+							 final String uuid, final String first, final String latest) {
+		if (token.isEmpty()) {
+			toast("先贴 token");
+			return;
+		}
+		showFlow();
+		statusView.setText("正在验证 token 并导入…");
+		Bg.run(this, "lob-import",
+			() -> api.lobImport(token, refresh, uuid, first, latest),
+			(d, err) -> {
+				if (err != null) {
+					statusView.setText("导入失败：" + com.wb2hub.app.ui.DashboardPage.messageOf(err));
+					return;
+				}
+				String nick = Json.str(d, "nickname", "");
+				boolean canRefresh = Json.bool(d, "can_refresh", false);
+				int models = (int) Json.num(d, "models", 0);
+				statusView.setText("已导入：" + nick + " · " + models + " 个模型"
+					+ (canRefresh ? " · 可自动续期" : " · ⚠ 不能自动续期"));
+				toast("导入成功");
+			});
+	}
+
+	private void showMonkeycodeImport() {
         final boolean[] intl = {false};
 
         LinearLayout box = Ui.column(this);

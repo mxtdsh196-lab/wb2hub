@@ -1148,8 +1148,18 @@ func TestModelsEndpoint(t *testing.T) {
 		t.Errorf("object=%v", resp["object"])
 	}
 	data := resp["data"].([]any)
-	if len(data) != 0 {
-		t.Errorf("models count=%d want 0 (pure dynamic, fetch failed)", len(data))
+	// ★只看 cn: 前缀（3.77）：其它域（minimax/trae/xiaohuanxiong/lobsterai）
+	// 的静态兜底模型常驻存在，不属于「CN 动态拉取失败」这条断言的范围。
+	cnCount := 0
+	for _, m := range data {
+		if mm, ok := m.(map[string]any); ok {
+			if id, ok := mm["id"].(string); ok && strings.HasPrefix(id, "cn:") {
+				cnCount++
+			}
+		}
+	}
+	if cnCount != 0 {
+		t.Errorf("cn models count=%d want 0 (pure dynamic, fetch failed)", cnCount)
 	}
 }
 
@@ -1175,8 +1185,17 @@ func TestModelsDynamic(t *testing.T) {
 	var resp map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &resp)
 	data := resp["data"].([]any)
-	if len(data) != 3 {
-		t.Fatalf("want 3 dynamic models, got %d: %v", len(data), data)
+	// ★只数 cn: 条目（3.77）：全量 data 里还有其它内置域的静态模型。
+	cnData := make([]any, 0, len(data))
+	for _, m := range data {
+		if mm, ok := m.(map[string]any); ok {
+			if id, ok := mm["id"].(string); ok && strings.HasPrefix(id, "cn:") {
+				cnData = append(cnData, m)
+			}
+		}
+	}
+	if len(cnData) != 3 {
+		t.Fatalf("want 3 dynamic cn models, got %d: %v", len(cnData), cnData)
 	}
 	ids := map[string]bool{}
 	for _, m := range data {
@@ -1239,9 +1258,18 @@ func TestModelsDynamicFetchFailEmpty(t *testing.T) {
 	var resp map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &resp)
 	data := resp["data"].([]any)
-	// 纯动态：失败 → 空
-	if len(data) != 0 {
-		t.Errorf("fetch failure should yield empty list (no static fallback): %d", len(data))
+	// ★只看 cn:（3.77）：其它内置域（minimax/trae/xiaohuanxiong/lobsterai）
+	// 有静态兜底模型，它们常驻存在，不属于「CN 动态拉取失败」的断言范围。
+	cnN := 0
+	for _, m := range data {
+		if mm, ok := m.(map[string]any); ok {
+			if id, ok := mm["id"].(string); ok && strings.HasPrefix(id, "cn:") {
+				cnN++
+			}
+		}
+	}
+	if cnN != 0 {
+		t.Errorf("fetch failure should yield empty cn list (no static fallback): %d", cnN)
 	}
 }
 

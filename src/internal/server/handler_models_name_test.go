@@ -40,8 +40,8 @@ func TestModelListNameFieldDynamicCN(t *testing.T) {
 func TestModelListNameFieldNoCNEmpty(t *testing.T) {
 	resetModelsCache()
 	h := NewHandler(Config{Pool: testPoolWith(), Upstream: upstream.New(), GlobalEnabled: false})
-	if got := h.modelList(); len(got) != 0 {
-		t.Fatalf("no CN account: modelList=%v want empty (pure dynamic)", got)
+	if got := modelsOfRealm(h.modelList(), "cn"); len(got) != 0 {
+		t.Fatalf("no CN account: cn modelList=%v want empty (pure dynamic)", got)
 	}
 }
 

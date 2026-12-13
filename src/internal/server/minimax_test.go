@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"workbuddy2api/internal/minimax"
+	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -155,10 +156,25 @@ func TestMinimaxErrMapping(t *testing.T) {
 }
 
 // TestMinimaxModelEntries 模型条目：前缀、上下文、**不编造能力字段**。
+//
+// ★ 3.68：`minimaxModelEntries` 从「无参纯静态」改成「读探测缓存」，
+// 这个测试跟着改两处：
+//
+//  1. 调 `h.minimaxModelEntries()` 需要 Handler（缓存挂在 Handler 上）
+//  2. `minimax_source` 不再是恒定的 "static" —— 无缓存时是 static，
+//     探测到之后是 cache。断言改成「必须是三种合法值之一」，
+//     锚在「来源标记存在且合法」这个行为上，不锚死某一个字面值
+//     （否则探测成功那天这条测试会红，而那不是 bug）。
+//
+// 同时补一条：M4 必须在兜底名单里 —— 上游 2026-12-11 已上线，
+// 静态表漏了它正是这次改动的起因。
 func TestMinimaxModelEntries(t *testing.T) {
-	entries := minimaxModelEntries()
+	// 用一个空池的 Handler：无 minimax 账号 → 探测起不来 → 回静态表。
+	// 这正好把「静态兜底」这条路径测到（不需要真账号、不碰网络）。
+	h := &Handler{cfg: Config{Pool: pool.New("")}}
+	entries := h.minimaxModelEntries()
 	if len(entries) != len(minimaxStaticModels) {
-		t.Fatalf("条目数=%d want %d", len(entries), len(minimaxStaticModels))
+		t.Fatalf("条目数=%d want %d（无账号时应回静态兜底）", len(entries), len(minimaxStaticModels))
 	}
 	byID := map[string]map[string]any{}
 	for _, e := range entries {
@@ -174,8 +190,11 @@ func TestMinimaxModelEntries(t *testing.T) {
 		if _, ok := e["supports_reasoning"]; ok {
 			t.Errorf("%s 思考档位未接线，不应标 supports_reasoning", id)
 		}
-		if e["minimax_source"] != "static" {
-			t.Errorf("%s 缺 minimax_source=static 标记", id)
+		// 3.68：来源标记必须是三种合法值之一（probe / cache / static）。
+		switch e["minimax_source"] {
+		case "probe", "cache", "static":
+		default:
+			t.Errorf("%s minimax_source=%v 不是合法来源标记", id, e["minimax_source"])
 		}
 	}
 	flash, ok := byID["MiniMax-M3.1-Flash"]
@@ -184,6 +203,10 @@ func TestMinimaxModelEntries(t *testing.T) {
 	}
 	if ctx, _ := flash["context_length"].(int64); ctx != 1000000 {
 		t.Fatalf("M3.1-Flash context_length=%v want 1000000（实测值）", flash["context_length"])
+	}
+	// 3.68：M4 上游已上线，兜底名单不能漏（漏了就是这次改动的原始症状）。
+	if _, ok := byID["MiniMax-M4"]; !ok {
+		t.Error("兜底名单缺 MiniMax-M4 —— 上游 2026-12-11 已有该模型")
 	}
 }
 

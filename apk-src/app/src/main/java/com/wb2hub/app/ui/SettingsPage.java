@@ -283,7 +283,73 @@ public class SettingsPage extends Page {
             + "提示词写在客户端，图以 base64 内联返回。"));
         card.addView(Ui.gap(c, Design.GAP));
 
-        card.addView(Ui.micro(c, "出网方式（切换后重启，约 1~3 秒）"));
+        // ── 代理内核总开关（3.59）──────────────────────────────────────
+        //
+        // ★ 为什么必须单独一行：内核是**所有上游共用**的基础设施，而下面那行
+        //   「出网方式」只回答「图片走哪条路」。此前内核的生死被绑在出网选择上 ——
+        //   为了图片直连点一下，就把整个 mihomo 关掉；用户也找不到一个
+        //   「只关心内核」的地方。现在开关独立，持久化在 wb2hub_kernel/enabled。
+        card.addView(Ui.micro(c, "代理内核（mihomo）· 关掉即退出进程，订阅与节点保留"));
+        card.addView(Ui.gap(c, Design.GAP_SM));
+        com.wb2hub.app.GatewayService svcK = com.wb2hub.app.GatewayService.getInstance();
+        com.wb2hub.app.ProxyKernel kk = svcK == null ? null : svcK.proxyKernel();
+        // ★ 开关的选中态必须直接读**存储**，不能依赖实例（3.64 修）。
+        //
+        // 原写法 `kk == null || kk.isEnabled()` 有两个问题：
+        //   ① `||` 短路：kk 为 null 时根本不调 isEnabled()，于是「服务未就绪」
+        //      被当成「启用」显示 —— 而内核其实没跑。用户看到开关在「启用」，
+        //      以为自己的关闭没保存，实际是**显示错了**。
+        //   ② 依赖实例意味着冷启动/服务未起时必然误报。
+        //
+        // 开关是持久化状态，与进程无关：存储里是 false 就该显示「关闭」。
+        final boolean kOn0 = kk != null ? kk.isEnabled()
+            : com.wb2hub.app.ImageUpstream.kernelEnabledStatic(c);
+        LinearLayout kseg = Ui.row(c);
+        final TextView[] kchips = new TextView[2];
+        final String[] klabels = {"启用", "关闭"};
+        for (int ki = 0; ki < 2; ki++) {
+            final boolean want = ki == 0;
+            final TextView kt = Ui.text(c, klabels[ki], Design.FS_MICRO, Design.TEXT_SECONDARY());
+            kt.setPadding(Ui.dp(c, 16f), Ui.dp(c, 8f), Ui.dp(c, 16f), Ui.dp(c, 8f));
+            kt.setGravity(android.view.Gravity.CENTER);
+            paintImageChip(c, kt, kOn0 == want);
+            kt.setOnClickListener(v -> {
+                com.wb2hub.app.GatewayService s = com.wb2hub.app.GatewayService.getInstance();
+                com.wb2hub.app.ProxyKernel k = s == null ? null : s.proxyKernel();
+                if (k == null) {
+                    toast("网关服务未运行，先启动网关");
+                    return;
+                }
+                k.setEnabled(want);   // 持久化：SharedPreferences 立即落盘，重启后保持
+                for (int j = 0; j < 2; j++) paintImageChip(c, kchips[j], (j == 0) == want);
+                if (want) {
+                    k.start();
+                    toast("内核已启用，启动中");
+                } else {
+                    k.stop();   // 真停进程，不是只置标志
+                    // 图片出网还指着内核时降级为直连，否则会留下「出网=内置内核、
+                    // 但内核关着」的死状态，用户只会看到连接被拒，查不出是开关关的。
+                    android.content.SharedPreferences isp =
+                        main.getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE);
+                    if ("kernel".equals(isp.getString("egress", ""))) {
+                        isp.edit().putString("egress", "").putString("proxy", "").apply();
+                        s.restartImageUpstream();
+                        toast("内核已关闭，图片出网已降级为直连");
+                    } else {
+                        toast("内核已关闭，进程已退出");
+                    }
+                }
+                refreshKernelState();
+                refreshImageState();
+            });
+            kchips[ki] = kt;
+            kseg.addView(kt);
+            if (ki == 0) kseg.addView(Ui.gap(c, Design.GAP_SM));
+        }
+        card.addView(kseg);
+        card.addView(Ui.gap(c, Design.GAP));
+
+        card.addView(Ui.micro(c, "图片出网方式（切换后重启，约 1~3 秒）"));
         card.addView(Ui.gap(c, Design.GAP_SM));
 
         final android.content.SharedPreferences sp =
@@ -296,8 +362,13 @@ public class SettingsPage extends Page {
         //   永远不相等 —— 结果每次重进设置页三个按钮全都不亮，用户以为
         //   没保存成功。proxy 是「给上游用的地址」，egress 才是「用户选了哪档」。
         final String PK_EGRESS = "egress";
-        final String[] opts = {"kernel", "http://127.0.0.1:7890", ""};
-        final String[] labels = {"内置内核", "外部 Clash", "直连"};
+        // ★ 3.63：外部代理端口不再写死 7890。7890 只是 mihomo/Clash 的默认值，
+        //   用户的 Clash 可能开在 7891/7897/1080/2080。端口存在 wb2hub_image/clashPort，
+        //   这里读它来拼 opts[1]；改端口后要重建这一行，所以下面单独给了输入框。
+        final int clashPortNow = com.wb2hub.app.ImageUpstream.clashPortStatic(c);
+        final String clashUrlNow = "http://127.0.0.1:" + clashPortNow;
+        final String[] opts = {"kernel", clashUrlNow, ""};
+        final String[] labels = {"内置内核", "外部 Clash:" + clashPortNow, "直连"};
         String saved = sp.getString(PK_EGRESS, null);
         if (saved == null) {
             // 老版本没有这个 key：按 proxy 的实际值猜一次，之后统一用 key。
@@ -323,7 +394,10 @@ public class SettingsPage extends Page {
                 boolean useKernel = "kernel".equals(opts[idx]);
                 com.wb2hub.app.GatewayService svc = com.wb2hub.app.GatewayService.getInstance();
                 com.wb2hub.app.ProxyKernel k = svc == null ? null : svc.proxyKernel();
-                if (k != null) k.setEnabled(useKernel);
+                // ★ 不在这里 setEnabled（3.59解耦）：内核生死归上面那行独立开关，
+                //   这张卡只回答「图片走哪条路」。否则为了图片直连点一下，
+                //   就把整个 mihomo 关掉，别的上游跟着一起哑。
+                //   内核没启用时选了这档不会自动把它拉起来，由状态行如实提示。
                 // proxy 写「上游真正要连的地址」：内核 → 它的混合端口，其余原样
                 sp.edit().putString("proxy", useKernel && k != null ? k.proxyUrl() : opts[idx]).apply();
                 for (int j = 0; j < opts.length; j++) paintImageChip(c, chips[j], j == idx);
@@ -339,6 +413,48 @@ public class SettingsPage extends Page {
             if (i < opts.length - 1) seg.addView(Ui.gap(c, Design.GAP_SM));
         }
         card.addView(seg);
+
+        // ---- 外部代理端口（3.63）----
+        //
+        // ★ 为什么给这一行：7890 是 mihomo/Clash 的默认混合端口，不是协议规定。
+        //   用户把 Clash 开在 7891/7897/1080/2080 时，App 会一直说「找不到出口」，
+        //   而错误信息完全指不到端口这一层 —— 看起来像 Clash 没开。
+        card.addView(Ui.gap(c, Design.GAP));
+        card.addView(Ui.micro(c, "外部代理端口（Clash 的混合端口，缺省 7890）"));
+        card.addView(Ui.gap(c, Design.GAP_SM));
+        LinearLayout prow = Ui.row(c);
+        TextView portBtn = pillButton(c, "端口 " + clashPortNow);
+        portBtn.setOnClickListener(v -> {
+            Dialog.promptBig(c, "外部代理端口",
+                "填 Clash / mihomo 的混合端口（HTTP 与 SOCKS 合一那个）。常见：7890、7891、7897、1080、2080。",
+                String.valueOf(com.wb2hub.app.ImageUpstream.clashPortStatic(c)), txt -> {
+                    int p;
+                    try {
+                        p = Integer.parseInt(txt == null ? "" : txt.trim());
+                    } catch (Exception e) {
+                        toast("端口必须是数字");
+                        return;
+                    }
+                    if (p < 1 || p > 65535) {
+                        toast("端口需在 1~65535");
+                        return;
+                    }
+                    com.wb2hub.app.ImageUpstream.setClashPortStatic(c, p);
+                    // 用户当前选的是「外部 Clash」时，proxy 里存的是**旧端口地址**，
+                    // 必须同步改掉，否则改完端口上游还在连老地址。
+                    String eg = sp.getString(PK_EGRESS, "");
+                    if (eg != null && !eg.isEmpty() && !"kernel".equals(eg)) {
+                        sp.edit().putString("proxy", "http://127.0.0.1:" + p).apply();
+                    }
+                    portBtn.setText("端口 " + p);
+                    com.wb2hub.app.GatewayService s2 = com.wb2hub.app.GatewayService.getInstance();
+                    if (s2 != null) s2.restartImageUpstream();
+                    refreshImageState();
+                    toast("已改为 " + p + "，图片上游重启中（重进本页可刷新三档标签）");
+                });
+        });
+        prow.addView(portBtn);
+        card.addView(prow);
 
         // ---- 订阅（弹窗选择 / 添加 / 删除）----
         card.addView(Ui.gap(c, Design.GAP));
@@ -531,13 +647,30 @@ public class SettingsPage extends Page {
             name.setOnClickListener(v -> {
                 // 应用：切 activeSub → 重启内核（节点清单按订阅分键，天然跟着变）
                 k.setActiveSub(sb.url);
-                k.setEnabled(true);
-                ctx.getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE)
-                    .edit().putString("proxy", k.proxyUrl()).apply();
-                svc.restartProxyKernel();
+                // ★ 不再 setEnabled(true)（3.63）。
+                //
+                // 原代码在这里无条件把内核打开，于是「用户关了内核 → 点一下订阅
+                // （哪怕只是换条线路）→ 内核又被拉起来」。表现就是
+                // 「每次打开都要关一次」—— 真正的写 true 的地方是这里，
+                // 不是开关本身的持久化。
+                //
+                // 订阅只回答「用哪条线路」，不回答「内核要不要开」。
+                // 内核没启用时仍可切订阅（配置会存下），由状态行如实提示。
+                boolean kernelOn = k.isEnabled();
+                if (kernelOn) {
+                    ctx.getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE)
+                        .edit().putString("proxy", k.proxyUrl()).apply();
+                    svc.restartProxyKernel();
+                } else {
+                    // 内核关着：只落订阅，不碰进程。若图片出口正指着内核端口，
+                    // 保持原样即可（内核没起时 proxyUrl 会退回外部 Clash）。
+                    ctx.getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE)
+                        .edit().putString("proxy", k.proxyUrl()).apply();
+                }
                 if (holder[0] != null) holder[0].dismiss();
                 btn.setText(subBtnLabel());
-                toast("已切到「" + sb.name + "」，内核重启中");
+                toast(kernelOn ? ("已切到「" + sb.name + "」，内核重启中")
+                               : ("已切到「" + sb.name + "」（内核当前关闭，启用后生效）"));
                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                     refreshKernelState();
                     btn.setText(subBtnLabel());
@@ -567,12 +700,17 @@ public class SettingsPage extends Page {
                 if (url == null || url.trim().isEmpty()) return;
                 k.addSub(null, url.trim());
                 k.setActiveSub(url.trim());
-                k.setEnabled(true);
+                // ★ 同样不再 setEnabled(true)（3.63，理由见上方订阅选择处）。
+                //   加订阅只是加一条线路，不代表用户想把内核打开。
+                boolean kernelOn2 = k.isEnabled();
                 ctx.getSharedPreferences("wb2hub_image", Context.MODE_PRIVATE)
                     .edit().putString("proxy", k.proxyUrl()).apply();
-                svc.restartProxyKernel();
+                if (kernelOn2) {
+                    svc.restartProxyKernel();
+                }
                 btn.setText(subBtnLabel());
-                toast("已添加并应用，内核重启中");
+                toast(kernelOn2 ? "已添加并应用，内核重启中"
+                                : "已添加（内核当前关闭，启用后生效）");
                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                     refreshKernelState();
                     btn.setText(subBtnLabel());
@@ -701,7 +839,7 @@ public class SettingsPage extends Page {
             return;
         }
         if (!k.isEnabled()) {
-            kernelState.setText("○ 已关闭（出网方式不是「内置内核」）");
+            kernelState.setText("○ 已关闭（上方「代理内核」开关）");
             kernelState.setTextColor(Design.TEXT_SECONDARY());
             return;
         }

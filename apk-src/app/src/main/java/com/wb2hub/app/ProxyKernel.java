@@ -1,29 +1,29 @@
-// ProxyKernel.java
-// 内置代理内核（mihomo 裁剪版）的进程托管。
-//
-// ================== 为什么需要这个东西 ==================
-// 用户要求「不用装 Clash、应用自带代理」，且「要轻量」。方案定为把 mihomo
-// 裁剪版（34.7MB，只保留 vmess/http/socks 拨号能力）打进 APK，由本类托管成
-// 常驻子进程，图片上游（chatgpt2api）通过 HTTP_PROXY 指向它的混合端口。
-//
-// ================== 实测过的关键事实 ==================
-// ① **必须同 UID**：不同 UID 互相访问不了 127.0.0.1 端口（proot 里访问不到
-//    App 的 7863，反向同理）。所以内核必须由本 App exec 起来。
-// ② **geo 文件一个都不要**：只要配置里不出现 GEOIP/GEOSITE/IP-ASN 规则，
-//    内核就完全不碰 geodata。反之（实测复现 3 次）它会去 github.com 下载
-//    geoip.metadb，而本机 github.com 直连不通 —— 日志停在
-//    「Can't find MMDB, start download」再也不动，端口永不监听。所以本类
-//    生成的配置**只用 DOMAIN-SUFFIX 规则**。
-// ③ **订阅里的 9904 行配置不能直接用**：那是给整机代理的（9018 条规则 +
-//    GEOIP）。我们只需要让 openai/chatgpt 走代理，2~4 条规则足够，启动 4ms。
-// ④ 节点域名**分钟级轮换**：每次拉订阅 server 都变，旧快照的节点必然失效。
-//    所以订阅必须支持「填在设置页、启动时现拉」。
-//
-// ================== 端口约定 ==================
-//   混合代理  127.0.0.1:17910   （HTTP_PROXY 指这里）
-//   管理接口  127.0.0.1:19110   （切换节点、测速用）
-// 挑高位是为了避开 7890（用户自己的 Clash）、8080（系统 IPv6 占用）、
-// 18090（图片上游）。
+        // ProxyKernel.java
+        // 内置代理内核（mihomo 裁剪版）的进程托管。
+        //
+        // ================== 为什么需要这个东西 ==================
+        // 用户要求「不用装 Clash、应用自带代理」，且「要轻量」。方案定为把 mihomo
+        // 裁剪版（34.7MB，只保留 vmess/http/socks 拨号能力）打进 APK，由本类托管成
+        // 常驻子进程，图片上游（chatgpt2api）通过 HTTP_PROXY 指向它的混合端口。
+        //
+        // ================== 实测过的关键事实 ==================
+        // ① **必须同 UID**：不同 UID 互相访问不了 127.0.0.1 端口（proot 里访问不到
+        //    App 的 7863，反向同理）。所以内核必须由本 App exec 起来。
+        // ② **geo 文件一个都不要**：只要配置里不出现 GEOIP/GEOSITE/IP-ASN 规则，
+        //    内核就完全不碰 geodata。反之（实测复现 3 次）它会去 github.com 下载
+        //    geoip.metadb，而本机 github.com 直连不通 —— 日志停在
+        //    「Can't find MMDB, start download」再也不动，端口永不监听。所以本类
+        //    生成的配置**只用 DOMAIN-SUFFIX 规则**。
+        // ③ **订阅里的 9904 行配置不能直接用**：那是给整机代理的（9018 条规则 +
+        //    GEOIP）。我们只需要让 openai/chatgpt 走代理，2~4 条规则足够，启动 4ms。
+        // ④ 节点域名**分钟级轮换**：每次拉订阅 server 都变，旧快照的节点必然失效。
+        //    所以订阅必须支持「填在设置页、启动时现拉」。
+        //
+        // ================== 端口约定 ==================
+        //   混合代理  127.0.0.1:17910   （HTTP_PROXY 指这里）
+        //   管理接口  127.0.0.1:19110   （切换节点、测速用）
+        // 挑高位是为了避开 7890（用户自己的 Clash）、8080（系统 IPv6 占用）、
+        // 18090（图片上游）。
 
 package com.wb2hub.app;
 
@@ -57,6 +57,26 @@ public final class ProxyKernel {
      * 3 以上则要等更久才发现（节点轮换是分钟级，生图又要 20 秒，拖太久）。
      */
     private static final int EGRESS_FAILS_BEFORE_RELOAD = 2;
+    /**
+     * 失败换节点阈值。
+     *
+     * 为什么不是 1：偶发单次失败（TUN 抖动、DNS 瞬时错）换节点会让
+     * 当前连接白白重建、还可能从好节点换到坏节点。2 次能排除瞬时抖动。
+     */
+    private static final int EGRESS_FAILS_BEFORE_ROTATE = 2;
+    /** 两次换节点之间的最小间隔（毫秒）。免费节点分钟级波动，太频会刷上游。 */
+    private static final long ROTATE_MIN_INTERVAL_MS = 60_000L;
+    /**
+     * 探测单个节点的上游超时（毫秒）。比默认 5000 短，失败早点放弃。
+     *
+     * 注意别和类里已有的 PROBE_TIMEOUT_MS 混了：那个是「和内核 API 说话」
+     * 的超时（2000ms），这里是「让节点去探 chatgpt.com」的超时。
+     */
+    private static final int NODE_PROBE_TIMEOUT_MS = 3000;
+    /** 延迟低于这个值就算够用，不再继续探剩下的。 */
+    private static final int GOOD_ENOUGH_MS = 1500;
+    /** delayOf 默认上游超时。 */
+    private static final int DELAY_TIMEOUT_MS = 5000;
     /** 内核二进制名（与其它可执行文件同在 lib/arm64-v8a/）。 */
     private static final String BIN_NAME = "libmihomo.so";
     /** 偏好文件名。 */
@@ -64,6 +84,8 @@ public final class ProxyKernel {
     /** 探活 / 拉配置的超时。 */
     private static final int PROBE_TIMEOUT_MS = 2000;
     private static final int FETCH_TIMEOUT_MS = 20000;
+    /** 停进程时等待其真正退出的上限（3.63）。超时则 destroyForcibly。 */
+    private static final long STOP_WAIT_MS = 3000L;
 
     /**
      * 走代理的域名后缀。
@@ -146,6 +168,8 @@ public final class ProxyKernel {
     public volatile int egressFails = 0;
     /** lastReloadAt 上次自动重载的时间戳（毫秒），用于节流。 */
     public volatile long lastReloadAt = 0;
+    /** 上次换节点的时间戳（毫秒），用于节流。 */
+    public volatile long lastRotateAt = 0;
 
     public ProxyKernel(Context ctx) {
         this.ctx = ctx.getApplicationContext();
@@ -281,11 +305,32 @@ public final class ProxyKernel {
 
     /** isEnabled 是否启用内置内核（关掉就走「直连/外部 Clash」）。 */
     public boolean isEnabled() {
-        return prefs.getBoolean("enabled", true);
+        boolean v = prefs.getBoolean("enabled", true);
+        // ★ 启动时打一行（3.63）：排查「明明关了，重启又自己开了」时，
+        //   必须先知道**读到的值是什么**——是写入没落盘（apply 的坑），
+        //   还是别处又把它写回 true。不打这一行就只能靠猜。
+        //   只在值变化时打，避免 tick 每轮刷屏。
+        if (lastLoggedEnabled == null || v != lastLoggedEnabled.booleanValue()) {
+            lastLoggedEnabled = Boolean.valueOf(v);
+            Log.i("WB2Hub", "kernel isEnabled=" + v
+                + "（来自 " + PREF + "/enabled，缺省 true）");
+        }
+        return v;
     }
 
+    /** lastLoggedEnabled 上次打日志的 enabled 值，避免刷屏。 */
+    private volatile Boolean lastLoggedEnabled = null;
+
     public void setEnabled(boolean v) {
-        prefs.edit().putBoolean("enabled", v).apply();
+        // ★ 必须用 commit() 而不是 apply()（3.63 修）。
+        //
+        // apply() 只把改动排进内存队列、由后台线程异步落盘。用户点完开关
+        // 立刻杀进程/关机时，这次写入可能**根本没落盘** —— 重启后读到的还是
+        // 旧值 true，表现就是「每次打开都要重新关一次」。
+        //
+        // 这是全项目唯一一个「用户改了必须活到下次启动」的开关，且写入是
+        // 单键布尔、耗时在毫秒级，同步落盘的代价完全可以接受。
+        prefs.edit().putBoolean("enabled", v).commit();
     }
 
     public boolean isProcessAlive() {
@@ -311,8 +356,19 @@ public final class ProxyKernel {
         //   而 UI 用的是 activeSub()。用户选第二条订阅时，这里会判成
         //   「没配订阅」直接 return false，内核永远不起、界面永远「未就绪」。
         //   同一逻辑只能有一条真源，统一按 activeSub() 判。
-        if (!mainGatewayReady || !isEnabled()
-            || activeSub() == null || activeSub().isEmpty()) {
+        // ★ 关闭开关必须**真的停进程**，不能只置 running=false。
+        //   只置标志会让 mihomo 继续占着混合端口、继续吃内存，
+        //   用户看到「已关闭」，ps 里进程还活着 —— 那不叫开关。
+        if (!isEnabled()) {
+            if (isProcessAlive()) {
+                stop();
+                Log.i("WB2Hub", "kernel stopped: 开关已关闭（enabled=false）");
+            }
+            running = false;
+            starting = false;
+            return false;
+        }
+        if (!mainGatewayReady || activeSub() == null || activeSub().isEmpty()) {
             running = false;
             starting = false;
             // 日志要打出**每个判据的实际值**：只说「没就绪」查不出是哪个条件拦的
@@ -341,20 +397,25 @@ public final class ProxyKernel {
                 Log.i("WB2Hub", "kernel applied manual node: " + want);
             }
         }
-        // ★ 连续失败达阈值 → 自动热重载。
+        // ★ 两级自愈：便宜的先做，贵的后做。
         //
-        // 为什么放在这里：节点域名是**分钟级轮换**的，用户不可能每隔几分钟
-        // 进设置页点一次「应用」。而热重载只要 ~1 秒且不断端口（payload 方式），
-        // 代价远小于“生图直接失败”。
+        //   ① 换节点（rotateOnFail）：改 selector，几十毫秒。绝大多数失败
+        //      只是「选到了刚坏的那个节点」——实测日本1 挂、其余 6 个都通。
+        //   ② 换完还失败才重载：拉订阅 + 解析 + 重建，1~3 秒。只有「整批
+        //      节点都过期」（订阅域名轮换）才走到这一步。
         //
-        // 三重节流：达阈值 + 距上次 >90 秒 + 没有正在进行的重载。
-        // 90 秒是经验值：小于它会让“节点真的全挂”时反复拉订阅刷爆上游。
-        if (running && egressFails >= EGRESS_FAILS_BEFORE_RELOAD
-            && System.currentTimeMillis() - lastReloadAt > 90_000L) {
-            lastReloadAt = System.currentTimeMillis();
+        // 这样做的电量意义：旧实现一旦失败就直接重载，等于每次网络抖动都
+        // 付一次订阅拉取的代价。现在只有真的整批失效才拉。
+        if (running && egressFails >= EGRESS_FAILS_BEFORE_ROTATE) {
             egressFails = 0;
-            Log.i("WB2Hub", "kernel auto-reload: consecutive egress failures");
-            reload();
+            String swapped = rotateOnFail();
+            if (swapped != null) {
+                Log.i("WB2Hub", "kernel self-heal: rotated (cheap path)");
+            } else if (System.currentTimeMillis() - lastReloadAt > 90_000L) {
+                lastReloadAt = System.currentTimeMillis();
+                Log.i("WB2Hub", "kernel self-heal: reload config (expensive path)");
+                reload();
+            }
         }
         return running;
     }
@@ -363,6 +424,17 @@ public final class ProxyKernel {
     public synchronized boolean start() {
         if (isProcessAlive()) {
             return true;
+        }
+        // ★ 开关关闭时**不许起**：这是「内核开关」的唯一真源。
+        //   此前 tick 只拿 isEnabled() 做提前返回，start() 完全不看它，
+        //   于是 setEnabled(false) 之后任何 restartProxyKernel() 都能把进程
+        //   重新拉起来 —— 用户关了等于没关。守卫必须放在 start 入口，
+        //   因为调用方不止一处（tick / 设置页 / restart），堵漏要堵在最低层。
+        if (!isEnabled()) {
+            lastError = "内核已在设置里关闭";
+            running = false;
+            starting = false;
+            return false;
         }
         startAttempts++;
 
@@ -549,17 +621,53 @@ public final class ProxyKernel {
      * @return 最快节点名；全部失败返回 null
      */
     public String speedTest() {
-        List<String> nodes = nodes();
-        if (nodes.isEmpty()) {
+        return speedTest(nodes());
+    }
+
+    /**
+     * speedTest 在给定清单里找一个「够用」的节点。
+     *
+     * ★ 从「全局最快」改成「够用就停」，是为了省电和缩短卡顿：
+     *   旧实现把 7 个节点全探一遍（每个 5s 上游超时 + 12s 本地超时），
+     *   最坏 80 秒；而这批免费节点延迟差异对聊天/生图根本没区别。
+     *   现在探到第一个低于 GOOD_ENOUGH_MS 的就直接返回，其余不碰。
+     *
+     * 顺序很重要：先探**当前节点**和手动指定的节点，它们本来就在用，
+     * 探测成功等于零成本（不用切换、不用重建连接）。
+     */
+    public String speedTest(List<String> nodes) {
+        if (nodes == null || nodes.isEmpty()) {
             return null;
         }
+        // 候选顺序：当前在用的 → 手动指定的 → 其余。
+        List<String> order = new ArrayList<>();
+        if (activeNode != null && !activeNode.isEmpty() && nodes.contains(activeNode)) {
+            order.add(activeNode);
+        }
+        String manual = manualNode();
+        if (manual != null && !manual.isEmpty() && nodes.contains(manual) && !order.contains(manual)) {
+            order.add(manual);
+        }
+        for (String n : nodes) {
+            if (!order.contains(n)) {
+                order.add(n);
+            }
+        }
+
         String best = null;
         int bestMs = Integer.MAX_VALUE;
-        for (String n : nodes) {
-            int ms = delayOf(n);
-            if (ms > 0 && ms < bestMs) {
+        for (String n : order) {
+            int ms = delayOf(n, NODE_PROBE_TIMEOUT_MS);
+            if (ms <= 0) {
+                continue; // 死的，继续看下一个
+            }
+            if (ms < bestMs) {
                 bestMs = ms;
                 best = n;
+            }
+            // 够用就停：不再探剩下的（省电、省时）。
+            if (ms <= GOOD_ENOUGH_MS) {
+                break;
             }
         }
         lastDelayMs = bestMs == Integer.MAX_VALUE ? -1 : bestMs;
@@ -947,6 +1055,11 @@ public final class ProxyKernel {
      * 这条路径由内核自己拨号，比「切过去再 curl」快得多，也互不干扰。
      */
     public int delayOf(String node) {
+        return delayOf(node, DELAY_TIMEOUT_MS);
+    }
+
+    /** delayOf 带自定义上游超时。探测场景要用更短的（见 pickFastest）。 */
+    public int delayOf(String node, int timeoutMs) {
         try {
             // ★ URLEncoder 是按 form 编码的，会把空格编成 '+'；而这是**路径段**
             //   （/proxies/{name}），服务端按路径解码，'+' 不会被还原成空格，
@@ -954,7 +1067,7 @@ public final class ProxyKernel {
             //   所以这里统一把 '+' 换回 %20。
             String u = apiBase() + "/proxies/" + URLEncoder.encode(node, "UTF-8").replace("+", "%20")
                 + "/delay?url=" + URLEncoder.encode("https://chatgpt.com", "UTF-8")
-                + "&timeout=5000";
+                + "&timeout=" + timeoutMs;
             String body = httpGet(u, 12000);
             if (body == null) {
                 return -1;
@@ -1036,6 +1149,53 @@ public final class ProxyKernel {
     public volatile String lastSelectError = "";
 
     /** pickFastest 测速 → 切到最快节点。返回选中的节点名（全失败返回 null）。 */
+    /**
+     * rotateOnFail 连续出站失败后换一个节点。
+     *
+     * ★ 为什么不直接重载配置：重载要拉订阅（网络请求 + 解析 + 重建内核），
+     *   通常要 1~3 秒；而「当前节点坏了」只需要改一个 selector，几十毫秒。
+     *   所以先换节点（便宜），换完还不行才走重载（贵）。这是省电的关键：
+     *   绝大多数失败只是选到了刚坏的单节点，不必惊动内核。
+     *
+     * 返回换到的节点名；没有换（没得换 / 被节流）返回 null。
+     */
+    public String rotateOnFail() {
+        if (!running) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastRotateAt < ROTATE_MIN_INTERVAL_MS) {
+            return null;
+        }
+        List<String> all = nodes();
+        if (all.size() <= 1) {
+            return null; // 只有一个节点，换了也没意义
+        }
+        // 排除当前节点，避免“换到自己”。
+        List<String> others = new ArrayList<>();
+        for (String n : all) {
+            if (activeNode == null || !n.equals(activeNode)) {
+                others.add(n);
+            }
+        }
+        if (others.isEmpty()) {
+            return null;
+        }
+        String pick = speedTest(others);
+        if (pick == null) {
+            Log.w("WB2Hub", "kernel rotate: no healthy node among " + others.size());
+            return null;
+        }
+        if (!selectNode(pick)) {
+            Log.w("WB2Hub", "kernel rotate: select failed for " + pick);
+            return null;
+        }
+        lastRotateAt = now;
+        activeNode = pick;
+        Log.i("WB2Hub", "kernel rotated to " + pick + " after egress failures");
+        return pick;
+    }
+
     public String pickFastest() {
         String best = speedTest();
         if (best != null && selectNode(best)) {
@@ -1120,6 +1280,21 @@ public final class ProxyKernel {
         }
         try {
             p.destroy();
+            // ★ 等它真的退出（3.63）。destroy() 只是发信号，立即返回；
+            //   紧接着 start() 会撞上旧进程还占着的端口 —— 症状是
+            //   「新进程起来了但没监听」，Go 侧报 bind: address already in use
+            //   却仍打印 listening，排查时极具误导性。
+            //   3.56 在图片上游（ImageUpstream）修过同一处，内核这里漏了。
+            //
+            //   用 waitFor(timeout) 而不是无参 waitFor：进程若卡在不可中断的
+            //   状态（被系统冻结、或 Go 侧死循环），无参版会把调用线程一起挂死，
+            //   而调用方是 tick 探针线程 —— 挂了就再也不会自愈。
+            if (!p.waitFor(STOP_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                Log.w("WB2Hub", "kernel stop: 进程 " + STOP_WAIT_MS + "ms 未退出，强制 destroyForcibly");
+                p.destroyForcibly();
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         } catch (Throwable ignored) {
         }
     }

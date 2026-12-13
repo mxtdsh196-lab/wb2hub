@@ -49,6 +49,28 @@ public class DashboardPage extends Page {
     private StatChipView chipSticky, chipInflight;
     private StatChipView cnLight, globalLight, codeartsLight, traeLight, qoderLight, minimaxLight, mcLight, mcIntlLight;
 
+	// 3.77 新增两个内置域的灯。
+	//
+	// 为什么单独两行而不是塞进上面那行：那一行已经 8 个字段，再加会让
+	// 「域 → 灯」的对应关系更难读；分开声明也更清楚它们是后加的。
+	private StatChipView xhxLight, lobLight;
+
+ /**
+ * dynRow上游域卡片里的**动态行**（3.76）。
+ *
+ * openai-compat的实例名来自服务端配置，编译期不可能枚举，所以这一行
+ *由 update()按 realm_totals里出现的未知域填充；没有未知域时整行 GONE。
+ */
+ private LinearLayout dynRow;
+
+ /**
+ * dynSig上一次动态行的内容签名（逗号拼接的 realm名）。
+ *
+ *为什么要它：update()约1.5秒跑一次，每次都 removeAllViews +重建
+ *会让灯不停闪。只在「域集合变化」时重建。
+ */
+ private String dynSig = "";
+
     private TrendSparkView trend;
     private TextView trendHint;
 
@@ -223,21 +245,98 @@ public class DashboardPage extends Page {
         card.addView(row3);
 
         LinearLayout row4 = realmRow(c);
-        mcLight = realmChip(c, "MonkeyCode", Design.REALM_MONKEYCODE());
-        mcIntlLight = realmChip(c, "MonkeyCode INTL", Design.REALM_MONKEYCODE_INTL());
-        row4.addView(mcLight, Ui.lpw(1f));
-        row4.addView(Ui.gap(c, Design.GAP_SM));
-        row4.addView(mcIntlLight, Ui.lpw(1f));
-        card.addView(row4);
-        return card;
-    }
+ mcLight = realmChip(c, "MonkeyCode", Design.REALM_MONKEYCODE());
+ mcIntlLight = realmChip(c, "MonkeyCode INTL", Design.REALM_MONKEYCODE_INTL());
+ row4.addView(mcLight, Ui.lpw(1f));
+ row4.addView(Ui.gap(c, Design.GAP_SM));
+row4.addView(mcIntlLight, Ui.lpw(1f));
+	card.addView(row4);
 
-    /** realmRow 上游域网格的一行：行距取 GAP_XS（比默认小一档，压总高度）。 */
-    private LinearLayout realmRow(Context c) {
-        LinearLayout r = Ui.row(c);
-        r.setPadding(0, Ui.dp(c, Design.GAP_XS), 0, 0);
-        return r;
-    }
+	// 3.77：小浣熊 + LobsterAI 一行两格。
+	LinearLayout row5 = realmRow(c);
+	xhxLight = realmChip(c, "小浣熊", Design.REALM_XIAOHUANXIONG());
+	lobLight = realmChip(c, "LobsterAI", Design.REALM_LOBSTERAI());
+	row5.addView(xhxLight, Ui.lpw(1f));
+	row5.addView(Ui.gap(c, Design.GAP_SM));
+	row5.addView(lobLight, Ui.lpw(1f));
+	card.addView(row5);
+
+	// ★3.76：openai-compat实例是**配置里动态的**，这里预留一行，
+ //由 update()按 realm_totals里出现的未知域填充；没有就整行 GONE。
+ //
+ //为什么预留而不是每次重建整张卡：realmCard只在 build时执行一次，
+ //重建会让所有灯闪一下；而动态行是独立的，清空重填代价为零。
+ dynRow = realmRow(c);
+ dynRow.setVisibility(View.GONE);
+ card.addView(dynRow);
+ return card;
+ }
+
+    /** realmRow上游域网格的一行：行距取 GAP_XS（比默认小一档，压总高度）。 */
+ private LinearLayout realmRow(Context c) {
+ LinearLayout r = Ui.row(c);
+ r.setPadding(0, Ui.dp(c, Design.GAP_XS),0,0);
+ return r;
+ }
+
+ /**
+ * updateDynRealms按 realm_totals里的**未知域**填动态行（3.76）。
+ *
+ * ──什么是「未知域」 ────────────────────────────────────────
+ *
+ *不在内置9个 realm里的键 ——实际上只可能是 openai-compat的实例名
+ *（cn/global/codearts/trae/qoder/qoder-intl/minimax/monkeycode/
+ * monkeycode-intl之外）。实例名来自配置，编译期不可知，所以只能这样补。
+ *
+ * ──为什么不重建整张卡 ────────────────────────────────────────
+ *
+ * realmCard只在 build时执行一次。若每次 update都重建整卡，所有灯会闪，
+ *而且会丢掉 chip的引用（flagRealm依赖那些字段）。动态行是独立容器，
+ *清空重填不影响其它灯。
+ *
+ * ──为什么用签名去抖 ─────────────────────────────────────────
+ *
+ * update约1.5秒一次。每次都 removeAllViews + addView会让行内的数字
+ *不停闪。签名（域集合的逗号拼接）没变就完全不动。
+ */
+ private void updateDynRealms(Map<String, Object> realmTotals, Map<String, Object> servable) {
+ if (dynRow == null) return;
+ // 内置域：已有固定卡片，不再重复。
+		//
+		// ★3.79：这里必须与 allRealmNames() 保持同步（后端那份）。漏一个就会
+		// **重复显示两张卡** —— 该域既有固定卡片、又被当作"未知域"补进动态行。
+		// 3.77 加 xiaohuanxiong/lobsterai 时就是漏了这一处，面板出现
+		// 「小浣熊 / LobsterAI」与「xiaohuanxiong / lobsterai」各一份。
+		java.util.Set<String> known = new java.util.HashSet<>(java.util.Arrays.asList(
+			"cn", "global", "codearts", "trae", "qoder", "qoder-intl",
+			"minimax", "monkeycode", "monkeycode-intl",
+			"xiaohuanxiong", "lobsterai"));
+ java.util.List<String> extra = new java.util.ArrayList<>();
+ for (String k : realmTotals.keySet()) {
+ if (!known.contains(k)) extra.add(k);
+ }
+ java.util.Collections.sort(extra);
+ String sig = String.join(",", extra);
+ if (sig.equals(dynSig)) return; //域集合没变：不动
+ dynSig = sig;
+
+ dynRow.removeAllViews();
+ if (extra.isEmpty()) {
+ dynRow.setVisibility(View.GONE);
+ return;
+ }
+ dynRow.setVisibility(View.VISIBLE);
+ Context c = dynRow.getContext();
+ for (int i =0; i < extra.size(); i++) {
+ String realm = extra.get(i);
+ if (i >0) dynRow.addView(Ui.gap(c, Design.GAP_SM));
+ //标签用 realm原文：实例名是用户起的标识，再编中文名要靠映射表维护，
+ //而配置里新增实例时那个表必然漏。
+ StatChipView chip = realmChip(c, realm, Design.REALM_OPENAI_COMPAT());
+ dynRow.addView(chip, Ui.lpw(1f));
+ flagRealm(chip, realm, Design.REALM_OPENAI_COMPAT(), realmTotals, servable, realm);
+ }
+ }
 
     /**
      * realmChip 建一个上游域小格。
@@ -509,11 +608,25 @@ public class DashboardPage extends Page {
         flagRealm(globalLight, "WorkBuddy", Design.REALM_GLOBAL(), realmTotals, servable, "global");
         flagRealm(codeartsLight, "CodeArts", Design.REALM_CODEARTS(), realmTotals, servable, "codearts");
         flagRealm(traeLight, "Trae", Design.REALM_TRAE(), realmTotals, servable, "trae");
-        flagRealm(qoderLight, "Qoder", Design.REALM_QODER(), realmTotals, servable, "qoder");
+        // ★3.79：Qoder 有**两个区域**（qoder / qoder-intl），卡片必须合并统计。
+        //
+        // 此前只读 realm="qoder"，于是用户只有国际版账号时卡片显示「无可用」——
+        // 与 MonkeyCode（同样双区域）的处理不一致，明显是个缺陷。
+        // 合并口径与账号页的 platformRealms("qoder") 保持一致。
+		int qTotal = realmCount(realmTotals, "qoder", "total") + realmCount(realmTotals, "qoder-intl", "total");
+		int qHealthy = realmCount(realmTotals, "qoder", "healthy") + realmCount(realmTotals, "qoder-intl", "healthy");
+		boolean qServable = Json.bool(servable, "qoder", false) || Json.bool(servable, "qoder-intl", false);
+		flagRealmMerged(qoderLight, "Qoder", Design.REALM_QODER(), qTotal, qHealthy, qServable);
         flagRealm(minimaxLight, "MiniMax", Design.REALM_MINIMAX(), realmTotals, servable, "minimax");
         flagRealm(mcLight, "MonkeyCode", Design.REALM_MONKEYCODE(), realmTotals, servable, "monkeycode");
-        flagRealm(mcIntlLight, "MonkeyCode INTL", Design.REALM_MONKEYCODE_INTL(),
-            realmTotals, servable, "monkeycode-intl");
+flagRealm(mcIntlLight, "MonkeyCode INTL", Design.REALM_MONKEYCODE_INTL(),
+			realmTotals, servable, "monkeycode-intl");
+		// 3.77 新增两个内置域。它们与 minimax 同属「凭据段」域，
+		// 面板灯的口径一致（色点 = 该域当前可服务）。
+		flagRealm(xhxLight, "小浣熊", Design.REALM_XIAOHUANXIONG(), realmTotals, servable, "xiaohuanxiong");
+		flagRealm(lobLight, "LobsterAI", Design.REALM_LOBSTERAI(), realmTotals, servable, "lobsterai");
+		// ★3.76：填动态域行（openai-compat实例）。
+		updateDynRealms(realmTotals, servable);
 
         List<Map<String, Object>> accounts = Json.arrOfMaps(d, "accounts");
         if (total == 0) {
@@ -574,6 +687,41 @@ public class DashboardPage extends Page {
      * 为什么值得单独分：8 个域里常年有两三个是空的（CodeArts / MonkeyCode INTL 等），
      * 若都给「无可用」，总览看起来随时一片告警，真出故障时反而看不出来。
      */
+    /**
+     * realmCount 从 realm_totals 里安全读一个计数字段（缺键/类型异常一律返 0）。
+     *
+     * 为什么不用 Json.num(realmTotals, realm, 0)：那会把 realm 当键去取**数字**，
+     * 而 realm_totals 的结构是「每域一个对象」——这条坑 2.x 踩过（三盏灯恒 0）。
+     */
+    private static int realmCount(Map<String, Object> realmTotals, String realm, String field) {
+        if (realmTotals == null) return 0;
+        Object one = realmTotals.get(realm);
+        if (!(one instanceof Map)) return 0;
+        @SuppressWarnings("unchecked")
+        Map<String, Object> m = (Map<String, Object>) one;
+        return (int) Json.num(m, field, 0);
+    }
+
+    /**
+     * flagRealmMerged 填一个**多区域合并**的域灯（3.79）。
+     *
+     * 与 flagRealm 的唯一差别是：总数/可用数/可服务性由调用方先合并好再传进来。
+     * 用于 Qoder（qoder + qoder-intl），否则只有国际版账号时卡片会显示「无可用」。
+     */
+    private void flagRealmMerged(StatChipView chip, String label, int accent,
+                                 int total, int healthy, boolean servable) {
+        if (total == 0) {
+            chip.set("0", label + " · 未配置", Design.MUTED());
+            return;
+        }
+        String value = Integer.toString(healthy);
+        if (servable) {
+            chip.set(value, label, accent);
+        } else {
+            chip.set(value, label + " · 无可用", Design.MUTED());
+        }
+    }
+
     private void flagRealm(StatChipView chip, String label, int accent,
                            Map<String, Object> realmTotals, Map<String, Object> servable,
                            String realm) {

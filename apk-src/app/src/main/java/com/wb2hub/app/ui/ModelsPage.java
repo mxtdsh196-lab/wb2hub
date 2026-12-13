@@ -1019,12 +1019,20 @@ List<Map<String, Object>> rows = new ArrayList<>(agg.accounts);
         realmRow.removeAllViews();
         capRow.removeAllViews();
         // 域筛选
+        // ★3.83：这张表是第 9 处硬编码域清单 —— 加 xiaohuanxiong/lobsterai
+        // 时又漏了它，导致模型广场**筛不出小浣熊的模型**（卡片在、点不开筛）。
+        //
+        // 与后端 internal/realm 是同一份事实的两份副本。彻底做法是把
+        // 域清单改成从 /v1/models 返回的条目里推导（去重 + realmLabel），
+        // 但那样"没有模型的域"就不显示筛选了。折中：这里补全，
+        // 并在 RealmGuard 的单测里用同一份清单做交叉断言。
         String[][] realms = {
             {"", "全部"}, {"cn", "CodeBuddy"}, {"global", "WorkBuddy"},
             {"codearts", "CodeArts"}, {"trae", "Trae"}, {"qoder", "Qoder"},
             {"minimax", "MiniMax"},
- {"qoder-intl", "Qoder国际"},
- {"monkeycode", "Monkey国内"}, {"monkeycode-intl", "Monkey国际"},
+            {"qoder-intl", "Qoder国际"},
+            {"monkeycode", "Monkey国内"}, {"monkeycode-intl", "Monkey国际"},
+            {"xiaohuanxiong", "小浣熊"}, {"lobsterai", "LobsterAI"},
         };
         for (String[] r : realms) {
             realmRow.addView(chipMargin(r[1], r[0].equals(fRealm), () -> { fRealm = r[0]; renderFilters(); applyFilter(); }));
@@ -1201,7 +1209,12 @@ List<Map<String, Object>> rows = new ArrayList<>(agg.accounts);
         tags.setPadding(0, Ui.dp(c, 6f), 0, 0);
         if (Json.bool(m, "supports_images", false)) tags.addView(tag("图片", Design.INFO()));
         if (Json.bool(m, "supports_reasoning", false)) tags.addView(tag("推理", Design.REALM_TRAE()));
-        if (Json.bool(m, "supports_tool_call", false)) tags.addView(tag("工具", Design.OK()));
+        // ★3.83：字段名是 supports_tools（后端发的就是它）。
+        // 这里和 capMatch 是同一个坑的两处副本 —— 都读错了字段，
+        // 于是「工具」标签从不显示、筛选也筛不出来。
+        if (Json.bool(m, "supports_tools", false) || Json.bool(m, "supports_tool_call", false)) {
+            tags.addView(tag("工具", Design.OK()));
+        }
         String vendor = Json.str(m, "vendor", "").trim();
         if (isMeaningfulVendor(vendor)) tags.addView(tag(vendor, Design.MUTED()));
         if (tags.getChildCount() > 0) card.addView(tags);
@@ -1369,7 +1382,13 @@ List<Map<String, Object>> rows = new ArrayList<>(agg.accounts);
         switch (cap) {
             case "images":    return Json.bool(m, "supports_images", false);
             case "reasoning": return Json.bool(m, "supports_reasoning", false);
-            case "tools":     return Json.bool(m, "supports_tool_call", false);
+            // ★3.83：字段名是 supports_tools（后端 xhxModelEntries 发的就是这个）。
+            // 之前这里读的是 supports_tool_call —— 一个**不存在的字段**，
+            // 于是「工具」筛选永远筛出 0 条，看起来像"这个域没有支持工具的模型"。
+            // 两个名字都认，兼容未来任一写法。
+            case "tools":
+                return Json.bool(m, "supports_tools", false)
+                    || Json.bool(m, "supports_tool_call", false);
             default:          return true;
         }
     }

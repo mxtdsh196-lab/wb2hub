@@ -201,6 +201,30 @@ func (s *Store) MarkSlot(kind string, t time.Time, hour int) {
 	s.saveLocked()
 }
 
+// LastSlot 返回某类任务最近一次被标记的槽位键（`<CST日>|<小时>`）。
+//
+// 只读视图，供 /status 与测试断言用 —— 排查「今天到底跑没跑」时，
+// lastSlot 与 runs 必须能分别看到：两者的分歧（槽位有、runs 停在更早）
+// 就是「跑了但没跑完」的确诊信号（见 scheduler.dispatch 的 3.61 注释）。
+func (s *Store) LastSlot(kind string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSlot[kind]
+}
+
+// LastSlots 全量槽位快照（kind → `<CST日>|<小时>`），供 /status 渲染。
+//
+// 返回副本：调用方在 HTTP 处理里读，不能和 MarkSlot 的写并发共享同一个 map。
+func (s *Store) LastSlots() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.lastSlot))
+	for k, v := range s.lastSlot {
+		out[k] = v
+	}
+	return out
+}
+
 // SlotMissed 判断 kind 今天的 hour 槽位是否**尚未被触发**（补跑判定的读侧）。
 //
 // 三种输入返回 false（= 不需要补跑），每种都有明确理由：
@@ -220,6 +244,10 @@ func (s *Store) MarkSlot(kind string, t time.Time, hour int) {
 //
 // 现在按「槽位先后」判断：只有记录的小时 >= 目标小时，才说明该槽位跑过。
 func (s *Store) SlotMissed(kind string, now time.Time, hour int) bool {
+	// ★ 一律折算到 CST 再取年月日：下面构造槽位时刻用的是 cstZone，
+	//   而 now.Year/Month/Day 取的是 now 自己的时区。设备时区不是 UTC+8 时
+	//两者会错位一天（构造出「昨天 21:00 +08」，却按「今天」去比）。
+	n := now.In(cstZone)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.lastSlot[kind]
@@ -231,7 +259,7 @@ func (s *Store) SlotMissed(kind string, now time.Time, hour int) bool {
 		return false // 记录损坏：宁可不补，也不要重复触发
 	}
 	recDay, recHour := rec[:bar], rec[bar+1:]
-	today := day(now)
+	today := day(n)
 	if recDay == today {
 		// 今天有记录 —— 但要看是**哪个槽位**。
 		//
@@ -250,12 +278,54 @@ func (s *Store) SlotMissed(kind string, now time.Time, hour int) bool {
 		}
 		// 槽位比记录晚 —— 但还得确认「这个晚槽位本身已经到点」，
 		// 否则 12 点开机时会去补 21 点那次（提前跑，无意义且会重复打上游）。
-		slot := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, cstZone)
-		return !slot.After(now)
+		slot := time.Date(n.Year(), n.Month(), n.Day(), hour, 0, 0, 0, cstZone)
+		return !slot.After(n)
 	}
 	// 记录是更早的日期：今天该小时是否已过？过了才补（没过就等正常排程）。
-	slot := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, cstZone)
-	return !slot.After(now)
+	slot := time.Date(n.Year(), n.Month(), n.Day(), hour, 0, 0, 0, cstZone)
+	return !slot.After(n)
+}
+
+// SlotMissedOn 判断 **target 那一天**的 hour 槽位是否尚未被触发。
+//
+// 与 SlotMissed 的唯一区别是「基准日」可指定 —— 用于**跨天补跑**。
+//
+// ★ 为什么需要它（3.36 修）：SlotMissed 只回答「今天这个槽位跑没跑」。
+// 而手机端的真实场景是「21:00 时 App 没开着，次日 01:19 才开机」：
+// 此刻 runCatchUp 遍历今天的槽位（9/21）全都还没到 → best=-1 → 跳过，
+// 昨天 21:00 那个槽位**永久丢失**。3.35 只修了「同一天内 9点签过、
+// 21点前关机」这一半，跨天这一半仍是洞。
+//
+// 语义边界与 SlotMissed 一致：首次部署（无记录）不补；记录比目标日更晚不补。
+func (s *Store) SlotMissedOn(kind string, target, now time.Time, hour int) bool {
+	t := target.In(cstZone)
+	n := now.In(cstZone)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.lastSlot[kind]
+	if !ok || rec == "" {
+		return false // 首次：不补历史
+	}
+	bar := strings.LastIndex(rec, "|")
+	if bar <= 0 {
+		return false // 记录损坏：宁可不补
+	}
+	recDay, recHour := rec[:bar], rec[bar+1:]
+	tDay := day(t)
+	switch {
+	case recDay == tDay:
+		// 当天已有记录：比小时，越过目标小时才说明这槽跑过。
+		recH, err := strconv.Atoi(recHour)
+		if err != nil {
+			return false
+		}
+		return hour > recH
+	case recDay > tDay:
+		return false // 记录比目标日更晚：早就覆盖了
+	}
+	// 记录比目标日更早：目标日该槽位确实漏了。但只有它「已经到点」才补。
+	slot := time.Date(t.Year(), t.Month(), t.Day(), hour, 0, 0, 0, cstZone)
+	return !slot.After(n)
 }
 
 // PlanRetry 为 kind 排定一次当日失败重试，delay 为延迟，max 为当日上限。
