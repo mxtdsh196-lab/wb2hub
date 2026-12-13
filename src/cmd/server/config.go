@@ -42,9 +42,14 @@ type Config struct {
 		// 硬冷却固定为次日 04:00（CooldownUntilTomorrow4AM），连续错误语义并入熔断器。
 		// 旧 config 中的这些键因 JSON 未知字段而自然忽略，不报错。
 		SoftRate string `json:"soft_rate"` // "600s"，软限流冷却基数
-		// SoftRateMax 软冷却指数退避的封顶，默认 "2h"。
+		// SoftRateMax 软冷却指数退避的封顶，默认 "24h"。
+		//
+		// ★3.87：2h → 24h。这个值同时是「上游明示时长的截断帽」
+		// （pool.cappedSoftUntilLocked 用它算 cap），所以 2h 会把
+		// 「明日 00:00 重置」截成 2 小时，然后每隔 2 小时撞一次墙。
+		// 与 internal/pool.defaultSoftRateMax 保持一致。
 		// 空值回落默认，非法值报错（处理风格同 soft_rate）。
-		SoftRateMax string `json:"soft_rate_max"` // "2h"
+		SoftRateMax string `json:"soft_rate_max"` // "24h"
 	} `json:"cooldown"`
 
 	Schedule config.Schedule `json:"schedule"`
@@ -365,7 +370,7 @@ func Default() *Config {
 		StateFile: "./data/state.json",
 	}
 	c.Cooldown.SoftRate = "600s"
-	c.Cooldown.SoftRateMax = "2h"
+	c.Cooldown.SoftRateMax = "24h"
 	// 排程段默认值由 internal/config 集中维护（cmd/server 与 cmd/activity 共用，
 	// 消除 issue #49 的默认值漂移）。
 	c.Schedule = config.DefaultSchedule()
@@ -644,9 +649,10 @@ func (c *Config) normalize() error {
 	if c.SoftRateDur, err = time.ParseDuration(c.Cooldown.SoftRate); err != nil {
 		return fmt.Errorf("cooldown.soft_rate: %w", err)
 	}
-	// 空值回落默认 2h（Default() 已置值；此兜底覆盖显式 "" 与 Default() 被绕过的场景）。
+	// 空值回落默认 24h（Default() 已置值；此兜底覆盖显式 "" 与 Default() 被绕过的场景）。
+	// ★3.87：与 defaultSoftRateMax 对齐（原为 2h，会把上游明示的长重置时间截断）。
 	if c.Cooldown.SoftRateMax == "" {
-		c.Cooldown.SoftRateMax = "2h"
+		c.Cooldown.SoftRateMax = "24h"
 	}
 	if c.SoftRateMaxDur, err = time.ParseDuration(c.Cooldown.SoftRateMax); err != nil {
 		return fmt.Errorf("cooldown.soft_rate_max: %w", err)

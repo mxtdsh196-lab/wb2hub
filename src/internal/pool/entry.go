@@ -619,3 +619,13 @@ const (
 	defaultIdleWeightPerHour = 0.5
 	defaultIdleWeightMax     = 5.0
 )
+
+// DefaultSoftRateMax返回软冷却指数退避的默认封顶值。
+//
+//为什么导出：这个值在 cmd/server/config.go 里还有一份字面量默认值
+// （"24h"），两处必须一致 —— 3.78 只改了常量、没改 config，
+// 导致 24h 改造在运行时被 config 注入的 2h 覆盖、**静默失效**。
+// 导出后 cmd/server 的守卫测试可以直接比对两处，防止再分叉。
+func DefaultSoftRateMax() time.Duration {
+return defaultSoftRateMax
+}

@@ -74,7 +74,18 @@ public final class Changelog {
  private static final List<Version> versions = new ArrayList<>();
 
  static {
-// ══3.86 ════════════════════════════════════════════════════════
+// ══3.87 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.87", "2026-12-13",
+		"修 3.78 的 24h 冷却改造静默失效：两处默认值分叉",
+		list(
+			new Entry("**3.78 把软冷却封顶从 2h 改成 24h，但只改了一半** —— `internal/pool` 的 `defaultSoftRateMax` 常量改成了 24h，而 `cmd/server/config.go` 里 `Default()` 的字面量默认值还是 `\"2h\"`。运行时 `SetSoftRateMax(cfg.SoftRateMaxDur)` 注入的是**配置那份**，所以实际生效一直是 2h，24h 改造从没生效过。", "修复"),
+			new Entry("**后果不是报错，是悄悄变差**：这个值同时是「上游明示时长的截断帽」。上游说「明日 00:00 重置」，2h 帽会把它截成 2 小时，于是账号每 2 小时撞一次墙、反复失败，看起来像「号坏了」。", null),
+			new Entry("**三处一起对齐到 24h**：`Default()` 的赋值、`normalize()` 的空值兜底、字段注释与 `main.go` 的注入注释。测试里的 3 处 `2h` 断言同步改为 `24h`。", "修复"),
+			new Entry("**加了守卫测试防再犯**：新增 `cmd/server/softratemax_consistency_test.go`，把「config 默认值 == pool 常量」变成可强制的断言。导出 `pool.DefaultSoftRateMax()` 供比对。**反向验证过**：把配置改回 2h，测试立刻红并打印两处实际值。", "测试"),
+			new Entry("**顺带回答「小浣熊 429 多久」**（代码口径）：`200108`（瞬时并发/频率）→ `KindRate`，起点 `soft_rate=600s`，连续命中指数翻倍，封顶 `soft_rate_max`（现 24h）；`200109`（非官方客户端/临时限制）→ `KindRateLong`，固定静默 2h。若上游 body 带「将在 XX 重置」或 `Retry-After` 头，则**优先按上游给的时间**冷却，不用基数。", null)
+		)));
+
+	// ══3.86 ════════════════════════════════════════════════════════
 	versions.add(new Version("3.86", "2026-12-13",
 		"小浣熊思考语义转译（对齐 WorkBuddy/Operit口径）；实测出平台限制",
 		list(

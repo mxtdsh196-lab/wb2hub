@@ -14,8 +14,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.wb2hub.app"
-    android:versionCode="195"
- android:versionName="3.86">
+    android:versionCode="197"
+ android:versionName="3.87">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
 

@@ -161,8 +161,9 @@ func TestNewPoolConfigDefaults(t *testing.T) {
 	if c.Pool.IdleWeightPerHour != 0.5 || c.Pool.IdleWeightMax != 5.0 {
 		t.Errorf("idle weights=%v/%v", c.Pool.IdleWeightPerHour, c.Pool.IdleWeightMax)
 	}
-	if c.SoftRateMaxDur.Hours() != 2 {
-		t.Errorf("soft_rate_max=%v want 2h", c.SoftRateMaxDur)
+	// ★3.87：默认封顶从 2h 改为 24h（与 pool.defaultSoftRateMax 对齐）。
+	if c.SoftRateMaxDur.Hours() != 24 {
+		t.Errorf("soft_rate_max=%v want 24h", c.SoftRateMaxDur)
 	}
 	if !c.SessionSticky.Enabled {
 		t.Error("session_sticky.enabled want true")
@@ -242,7 +243,7 @@ func TestSoftRateMaxParsedFromFile(t *testing.T) {
 }
 
 func TestSoftRateMaxEmptyFallsBackToDefault(t *testing.T) {
-	// 键缺席 → Default() 的 2h 保留（空串无法 ParseDuration）。
+	// 键缺席 → Default() 的 24h 保留（空串无法 ParseDuration）。
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"cooldown":{"soft_rate":"90s"}}`), 0o600)
@@ -250,8 +251,8 @@ func TestSoftRateMaxEmptyFallsBackToDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.SoftRateMaxDur.Hours() != 2 {
-		t.Errorf("soft_rate_max=%v want 2h fallback", c.SoftRateMaxDur)
+	if c.SoftRateMaxDur.Hours() != 24 {
+		t.Errorf("soft_rate_max=%v want 24h fallback", c.SoftRateMaxDur)
 	}
 }
 
