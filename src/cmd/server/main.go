@@ -45,7 +45,7 @@ func modelJSONPath(stateFile string) string {
 // 曾经长期停在 "2.0.0"（2.0 → 2.31 一路没跟），于是「设置页显示 2.0.0、APK 是 2.31」
 // 自相矛盾——排查版本相关问题时这会把人和 AI 一起带偏（"看的是不是同一个版本？"）。
 // 改版本号时四处一起改：build-all.sh / apk-src/build.sh / AndroidManifest.xml / 这里。
-const serverVersion = "3.87"
+const serverVersion = "3.89"
 
 // logRingCap 日志环形缓冲容量：手机面板只需看最近日志，500 行足够定位问题，
 // 同时保证常驻内存可控（每行几十字节，总量几十 KB）。

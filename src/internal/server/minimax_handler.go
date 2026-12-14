@@ -81,6 +81,7 @@ func (h *Handler) minimaxChat(ctx context.Context, w http.ResponseWriter,
 		// 实测：软措辞下模型会自己联网搜，tool_calls 永远为空。详见
 		// minimax_tools_prompt.go 头注的两组对照数据。
 		prompt = minimaxToolsPrompt(tools) + "\n\n" + prompt
+		prompt = appendMinimaxToolsTail(prompt, tools) // ★3.89：末尾再提醒一次，防长对话稀释
 	}
 
 	sink := newMinimaxSink(w, model, stream)

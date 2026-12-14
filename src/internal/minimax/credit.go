@@ -40,6 +40,16 @@ type CreditBalance struct {
 	DailyGift float64
 	// PlanName套餐名（免费号为空串）。
 	PlanName string
+
+	// ModelAccess每模型可用状态（3.89）。
+	//
+	// 上游 get_membership_info的 model_display字段形如
+	// {"minimax/MiniMax-M4":{"access_state":"upgrade"}}。
+	// access_state=upgrade表示该模型需要订阅才能用；available才是能用。
+	//
+	// 之前网关不看这个字段，用户选 MiniMax-M4直接收到
+	// 50110:insufficient balance —— 而账号有10489积分，纯粹是模型没权限。
+	ModelAccess map[string]string
 }
 
 // FetchCredit读取账号当前积分余额。
@@ -63,6 +73,10 @@ func (c *Client) FetchCredit(ctx context.Context, cred Credential) (*CreditBalan
 			StatusCode int    `json:"status_code"`
 			StatusMsg  string `json:"status_msg"`
 		} `json:"base_resp"`
+		// ModelDisplay 形如 {"minimax/MiniMax-M4":{"access_state":"upgrade"}}
+		ModelDisplay map[string]struct {
+			AccessState string `json:"access_state"`
+		} `json:"model_display"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("minimax:余额响应非 JSON: %s", truncate(string(raw), 160))
@@ -74,12 +88,23 @@ func (c *Client) FetchCredit(ctx context.Context, cred Credential) (*CreditBalan
 		// 响应里**没有**余额字段：不能当0处理（0=额度用完，是个很重的结论）。
 		return nil, errors.New("minimax:余额响应缺 op_credit_summary")
 	}
+	access := make(map[string]string, len(out.ModelDisplay))
+	for key, v := range out.ModelDisplay {
+		id := key
+		if i := strings.IndexByte(id, '/'); i >= 0 && i+1 < len(id) {
+			id = id[i+1:]
+		}
+		if st := strings.TrimSpace(v.AccessState); st != "" {
+			access[id] = st
+		}
+	}
 	return &CreditBalance{
-		Remaining: parseDec(out.Summary.Total),
-		Purchased: parseDec(out.Summary.Purchased),
-		Free:      parseDec(out.Summary.Free),
-		DailyGift: parseDec(out.DailyGift.String()),
-		PlanName:  out.PlanName,
+		Remaining:   parseDec(out.Summary.Total),
+		ModelAccess: access,
+		Purchased:   parseDec(out.Summary.Purchased),
+		Free:        parseDec(out.Summary.Free),
+		DailyGift:   parseDec(out.DailyGift.String()),
+		PlanName:    out.PlanName,
 	}, nil
 }
 

@@ -36,7 +36,7 @@ if [ -z "${SO_PATH:-}" ]; then
   echo "   WARN: 未传 SO_PATH，改用仓库内 $SO（mtime $(date -r "$SO" +'%F %T' 2>/dev/null)）——确认是最新构建" >&2
 fi
 TRAE_SO=${TRAE_SO_PATH:-$PROJ/libtrae2api.so}
-VERSION=3.87
+VERSION=3.89
 AAPT2=$(command -v aapt2 || echo $BT/aapt2)
 D8=$BT/d8
 APKSIGNER=$(command -v apksigner || echo $BT/apksigner)

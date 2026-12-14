@@ -1050,6 +1050,15 @@ func (h *Handler) minimaxModelEntries() []map[string]any {
 			// 与 global/cn 同口径：把上游声明的思考档位透出，客户端据此渲染下拉。
 			entry["effort_options"] = m.EffortOptions
 		}
+// ★3.89：透出模型可用状态（available / upgrade）。
+// upgrade=需要订阅才能用，选了会报 50110 insufficient balance
+// ——而账号其实有积分。不显示这个，用户完全看不出为什么调不通。
+if m.AccessState != "" {
+entry["access_state"] = m.AccessState
+if m.AccessState != "available" {
+entry["model_available"] = false
+}
+}
 		out = append(out, entry)
 	}
 	return out

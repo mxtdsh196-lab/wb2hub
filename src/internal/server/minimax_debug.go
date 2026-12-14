@@ -58,6 +58,12 @@ func (h *Handler) adminDebugMinimaxProbe(w http.ResponseWriter, r *http.Request)
 		raw, err := cli.DebugRaw(ctx, cred, cred.AgentHost(), minimax.PathConfig, "")
 		writeDebugRaw(w, uid, "config", raw, err)
 
+	case "credit":
+		// 余额原始响应。排查「余额有 10158 但 chat 报 50110」：要看全字段，
+		// 尤其是 daily_login_gift_credit_remaining（chat 可能只认它）。
+		raw, err := cli.DebugRaw(ctx, cred, cred.AgentHost(), minimax.PathCredit, "{}")
+		writeDebugRaw(w, uid, "credit", raw, err)
+
 	case "session":
 		// 建会话要 agent_id：先拉一次列表，挑默认 agent（与生产同口径）。
 		list, err := cli.FetchAgents(ctx, cred)

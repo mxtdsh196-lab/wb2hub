@@ -131,6 +131,17 @@ type minimaxModelEntry struct {
 	ID            string
 	ContextLength int64
 	EffortOptions []string
+	// AccessState 该模型的可用状态（3.89）。
+	//
+	// 取自余额接口 get_membership_info 的 model_display，值域：
+	//
+	//	available  可用
+	//	upgrade    需要订阅才能用 ← 选了会直接 50110 insufficient balance
+	//	空         未知（余额没探到时不编造）
+	//
+	// 为什么要透出：用户选 MiniMax-M4 报「积分不足」，而账号有 10489 分，
+	// 真实原因是该模型 access_state=upgrade。不显示这个，用户只能干猜。
+	AccessState string
 }
 
 // minimaxModelCacheState 探测缓存。用独立 struct + mutex 而不是 sync.Map：
@@ -239,6 +250,14 @@ func (h *Handler) startMinimaxModelRefresh() {
 
 		cli := &minimax.Client{}
 		cfgs, err := cli.FetchConfig(ctx, cred)
+// 顺带拉一次余额：model_display.access_state 只在这个端点里。
+// 失败不影响模型列表（退回「未知」，不编造）。
+var modelAccess map[string]string
+if cb, cerr := cli.FetchCredit(ctx, cred); cerr == nil && cb != nil {
+modelAccess = cb.ModelAccess
+// ★3.89：余额一并写回池 —— 之前 minimax 只写面板缓存，池里 credits 恒 0。
+h.cfg.Pool.SetCredits(acct.UID, int64(cb.Remaining))
+}
 		now := time.Now()
 
 		if err != nil {
@@ -273,6 +292,7 @@ func (h *Handler) startMinimaxModelRefresh() {
 				ID:            id,
 				ContextLength: ctxLen,
 				EffortOptions: c.EffortOptions,
+				AccessState:   modelAccess[id],
 			})
 		}
 		if len(entries) == 0 {

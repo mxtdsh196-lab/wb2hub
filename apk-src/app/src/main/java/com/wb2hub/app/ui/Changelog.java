@@ -74,7 +74,28 @@ public final class Changelog {
  private static final List<Version> versions = new ArrayList<>();
 
  static {
-// ══3.87 ════════════════════════════════════════════════════════
+// ══3.89 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.89", "2026-12-14",
+		"minimax 工具调用实测：短对话可穿透；修长对话稀释与模型权限显示",
+		list(
+			new Entry("**实测结论：minimax 工具调用本来就能穿透**。带 `tools` 请求 `minimax:MiniMax-M3.1-Flash`，上游正确返回 `finish_reason=tool_calls` + `tool_calls:[{name:get_weather, arguments:{\"city\":\"北京\"}}]`。", "新增"),
+			new Entry("**之前测试报 50110 insufficient balance 不是工具问题，是选错模型**：从 `get_membership_info` 的 `model_display` 实测，`MiniMax-M4` / `DeepSeek-Flash` 的 `access_state=\"upgrade\"`（需订阅），`MiniMax-M3` / `MiniMax-M3.1-Flash` 才是 `available`。账号明明有 10489 积分却报余额不足，就是模型没权限，极误导。", "修复"),
+			new Entry("**`/v1/models` 新增 `access_state` / `model_available`**：选模型前就能看出哪些要订阅，不再靠 503 猜。`FetchBalance` 解析 `model_display`，去掉 `minimax/` 前缀按 model_id 存表。", "新增"),
+			new Entry("**修 minimax 的 credits 不写回池**：余额一直只写面板缓存 `minimaxBalanceStore`，从不调 `Pool.SetCredits`，导致账号卡片恒显示 0、选号权重用不上真实余额。现在模型探测时顺带拉余额并写回池。", "修复"),
+			new Entry("**长对话工具防稀释**：工具提示原来只在 prompt 最前面出现一次，对话一长就被历史稀释（表现为「长对话调不出工具」）。新增 `minimax_tools_tail.go`，在 prompt **末尾**追加精简提醒（近因效应）+ 工具名清单，只放一份不放整段大提示，避免 token 浪费。3 条单测覆盖。", "新增")
+		)));
+
+	// ══3.88 ════════════════════════════════════════════════════════
+	versions.add(new Version("3.88", "2026-12-13",
+		"修小浣熊签到：用错接口——setting_info只读状态，真入口是 desktop grant",
+		list(
+			new Entry("**小浣熊签到之前根本没在发分** ——`Checkin()`调的是 `GET /office/v3/setting_info`，而那只是个**只读**的状态接口（返回 `daily_point_claim.status=claimable/claimed`），调了不会发积分。所以面板一直写「签到已触发（上游未明确回报积分）」，余额一动不动。", "修复"),
+			new Entry("**从官方客户端 app.asar里挖到真入口**：`grantDesktopLoginPoints` → `POST /api/web/desktop/v1/login/points/grant`，headers必须带 `X-Client-Platform` + `X-Client-Version: v1.0.38`（**version必须带 v前缀**，客户端做了 `t.startsWith(\"v\")?t:\\`v${t}\\``归一）。返回 `{granted, popup:{points, display_name}}`。", null),
+			new Entry("**官方规则原文（i18n）**：「每日积分每天00:00发放，默认当日24:00清零，**当天登录后有效期延长至7天**」——不是手动领，是每天自动发，调这个接口(=登录)才延期。", null),
+			new Entry("**`Checkin()`重写**：先读余额 → POST grant →解析 granted/popup.points →读 setting_info拿 status（只做 UI展示）→再读余额做差值交叉校验。`CheckinAll`里那段重复的 `DesktopGrant`删除（同一个端点，第二次必然 granted:false，会把 Detail写成「已领过」误导用户）。", "修复")
+		)));
+
+	// ══3.87 ════════════════════════════════════════════════════════
 	versions.add(new Version("3.87", "2026-12-13",
 		"修 3.78 的 24h 冷却改造静默失效：两处默认值分叉",
 		list(

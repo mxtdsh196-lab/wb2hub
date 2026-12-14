@@ -179,68 +179,90 @@ type CheckinResult struct {
 // 为什么不做成「先查后领两次调用」：setting_info 本身就是查询+发放一体的，
 // 查完再领等于同一次调用。所以记一次调用即可，靠 status 判定。
 func (c *Client) Checkin(ctx context.Context, token string) (*CheckinResult, error) {
- // ★3.81 关键修正：Granted 的判定。
- //
- // 原实现写的是 Granted = (status == "claimed") —— 这是**错的**。
- // 上游语义是：
- //
- //   status == "claimed"  → **今天已经领过**（可能刚领，也可能几小时前领的）
- //   status != "claimed"  → 今天还没领
- //
- // 所以 "claimed" 本身**不能**证明「本次调用发放了积分」。原实现导致：
- // 用户点签到 → 回「已发放积分」→ 但余额一分没涨 → 看起来「签到没生效」。
- //
- // 正确做法：**签到前后各读一次余额，用差值判定**。
- // 该接口本身有幂等副作用（按 business_date 发放），所以：
- //   差额 > 0  → 本次真的发了（Granted=true，Points=差额）
- //   差额 == 0 → 今天早就领过（Already=true）
- //   差额 < 0  → 期间有对话消耗（签到仍成功，但算不出新增）
- //
- // 代价是多一次 balance 请求 —— 值得：余额是用户唯一能核对的数字，
- // 算错它会直接摧毁「签到能用」的信任。
+// ★3.88重大修正：真正的每日积分入口是 grant接口，不是 setting_info。
+//
+//官方客户端（app.asar）里的真函数：
+//
+//	grantDesktopLoginPoints: POST /api/web/desktop/v1/login/points/grant
+//	headers: X-Client-Platform: desktop-windows
+//	 X-Client-Version: v1.0.38 ←必须带 v前缀
+//	返回 {granted, popup:{points, display_name}}
+//
+//官方 i18n原文：
+//
+//	「每日积分每天00:00发放，默认当日24:00清零，当天登录后有效期延长至7天。」
+//
+//所以：每天自动发300；当天调这个接口（=登录）就把有效期延到7天。
+//
+//之前我们一直把 GET setting_info当签到 ——它只返回状态、**不发分**，
+//所以面板一直写「签到已触发（上游未明确回报积分）」。
+//
+//余额差值仍作交叉校验：delta>0 → Granted=true。
+var before int
+var hadBefore bool
+if b, err := c.FetchBalance(ctx, token); err == nil && b != nil {
+before, hadBefore = b.Available, true
+}
 
- // ① 签前余额
- var before int
- var hadBefore bool
- if b, err := c.FetchBalance(ctx, token); err == nil && b != nil {
- before, hadBefore = b.Available, true
- }
+//①真正的发放调用（桌面端每日登录积分）
+data, gerr := c.call(ctx, http.MethodPost, PathDesktopGrant, token,
+ClientPlatformDesktop, ClientVersionDesktop, map[string]any{})
 
- // ② 触发发放
- data, err := c.call(ctx, http.MethodGet, PathDaily, token, ClientPlatformDesktop, ClientVersionDesktop, nil)
- if err != nil {
- return nil, err
- }
- var w struct {
- DailyPointClaim DailyClaim `json:"daily_point_claim"`
- }
- if err := json.Unmarshal(data, &w); err != nil {
- return nil, fmt.Errorf("parse setting_info: %w", err)
- }
+var granted bool
+var popupPoints int
+if gerr == nil {
+var w struct {
+Granted bool `json:"granted"`
+Popup struct {
+Points int `json:"points"`
+DisplayName string `json:"display_name"`
+} `json:"popup"`
+}
+if json.Unmarshal(data, &w) == nil {
+granted = w.Granted
+popupPoints = w.Popup.Points
+}
+}
 
- res := &CheckinResult{Status: w.DailyPointClaim.Status}
- if w.DailyPointClaim.Enabled {
- res.Points = w.DailyPointClaim.Points
- }
+//②读 setting_info的 daily_point_claim拿状态（给 UI看已签/可领）
+status := ""
+if sdata, serr := c.call(ctx, http.MethodGet, PathDaily, token,
+ClientPlatformDesktop, ClientVersionDesktop, nil); serr == nil {
+var sw struct {
+DailyPointClaim DailyClaim `json:"daily_point_claim"`
+}
+if json.Unmarshal(sdata, &sw) == nil {
+status = sw.DailyPointClaim.Status
+}
+}
 
- // ③ 签后余额 + 差值判定
- if b, err := c.FetchBalance(ctx, token); err == nil && b != nil {
- res.Balance = b
- if !hadBefore {
- res.Already = strings.EqualFold(res.Status, "claimed")
- return res, nil
- }
- delta := b.Available - before
- if delta > 0 {
- res.Granted = true
- res.Points = delta
- } else {
- res.Already = strings.EqualFold(res.Status, "claimed")
- }
- return res, nil
- }
- res.Already = strings.EqualFold(res.Status, "claimed")
- return res, nil
+res := &CheckinResult{Status: status}
+res.Granted = granted
+if popupPoints >0 {
+res.Points = popupPoints
+}
+if !granted && status != "" {
+res.Already = strings.EqualFold(status, "claimed")
+}
+
+//③签后余额 +差值校验
+if b, err := c.FetchBalance(ctx, token); err == nil && b != nil {
+res.Balance = b
+if hadBefore {
+delta := b.Available - before
+if delta >0 {
+res.Granted = true
+if res.Points ==0 {
+res.Points = delta
+}
+}
+}
+}
+
+if gerr != nil {
+return res, gerr
+}
+return res, nil
 }
 
 // GrantResult 首登奖励结果。
@@ -324,16 +346,6 @@ func (c *Client) CheckinAll(ctx context.Context, token string) *CheckinSummary {
 		_ = before
 	}
 
-	// 首登奖励：两个都试，互不影响。
-	if g, err := c.DesktopGrant(ctx, token); err != nil {
-		sum.Detail["desktop"] = "失败：" + err.Error()
-	} else if g.Granted {
-		sum.OK = true
-		sum.GrantedPoints += g.Points
-		sum.Detail["desktop"] = fmt.Sprintf("首登奖励 +%d", g.Points)
-	} else {
-		sum.Detail["desktop"] = "已领过"
-	}
 	if g, err := c.MobileGrant(ctx, token); err != nil {
 		sum.Detail["mobile"] = "失败：" + err.Error()
 	} else if g.Granted {
